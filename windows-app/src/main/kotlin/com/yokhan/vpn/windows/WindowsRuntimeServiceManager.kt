@@ -96,7 +96,7 @@ class WindowsRuntimeServiceManager(
         val health = client.health()
         if (health.exitCode == 0) return health
         awaitInstalledServiceStartup()?.let { return it }
-        return install()
+        return install(forceRestart = presence() == true)
     }
 
     fun prepareWithoutConnecting(forceRestart: Boolean = false): RuntimeCommandResult {
@@ -235,8 +235,9 @@ internal fun buildInstallScript(
         [System.IO.File]::ReadAllText(${ '$' }tokenPath, [System.Text.Encoding]::ASCII).Trim()
     } else { '' }
     ${ '$' }tokenIsValid = ${ '$' }existingToken -cmatch '^[0-9a-f]{64}${'$'}'
+    ${ '$' }forceRestartService = ${if (forceRestart) "\$true" else "\$false"}
     if (${ '$' }serviceInstalled -and ${ '$' }service.State -eq 'Running') {
-        if (-not ${ '$' }tokenIsValid) {
+        if (-not ${ '$' }tokenIsValid -and -not ${ '$' }forceRestartService) {
             ${ '$' }stage = 'preserve_active_service'
             throw 'active_service_token_invalid'
         }
@@ -259,7 +260,14 @@ internal fun buildInstallScript(
         ${ '$' }serviceConfigPath = [System.IO.Path]::GetFullPath(${psSingleQuoted(assets.configuration.absolutePath)})
         ${ '$' }serviceConfigChanged = (Test-Path -LiteralPath ${ '$' }serviceConfigPath -PathType Leaf) -and
             ((Get-Item -LiteralPath ${ '$' }serviceConfigPath).LastWriteTimeUtc -gt ${ '$' }runtimeStarted)
-        ${ '$' }forceRestartService = ${if (forceRestart) "\$true" else "\$false"}
+        ${ '$' }gatesInstallRoot = [System.IO.Path]::GetDirectoryName(${ '$' }runtimeLauncher)
+        ${ '$' }runtimeBinDir = Join-Path ${ '$' }gatesInstallRoot 'app\resources\yokhan-runtime\windows'
+        foreach (${ '$' }binName in @('sing-box.exe', 'xray.exe', 'xray.sha256')) {
+            ${ '$' }binPath = Join-Path ${ '$' }runtimeBinDir ${ '$' }binName
+            if ((Test-Path -LiteralPath ${ '$' }binPath -PathType Leaf) -and ((Get-Item -LiteralPath ${ '$' }binPath).LastWriteTimeUtc -gt ${ '$' }runtimeStarted)) {
+                ${ '$' }forceRestartService = ${ '$' }true
+            }
+        }
         if (-not (${ '$' }wrapperChanged -or ${ '$' }launcherChanged -or ${ '$' }serviceJarChanged -or ${ '$' }serviceConfigChanged -or ${ '$' }forceRestartService)) {
             Write-Output 'GATES_SERVICE_STATE=running_matching'
             Write-Output 'GATES_TOKEN_STATE=preserved'
@@ -275,9 +283,11 @@ internal fun buildInstallScript(
         }
         ${ '$' }gatesRoot = [System.IO.Path]::GetDirectoryName(${ '$' }runtimeLauncher) +
             [System.IO.Path]::DirectorySeparatorChar
+        ${ '$' }roamingBinRoot = Join-Path ${ '$' }env:APPDATA 'GATES\bin\'
         Get-Process xray, sing-box -ErrorAction SilentlyContinue | Where-Object {
-            ${ '$' }_.Path -and ${ '$' }_.Path.StartsWith(
-                ${ '$' }gatesRoot, [System.StringComparison]::OrdinalIgnoreCase
+            ${ '$' }_.Path -and (
+                ${ '$' }_.Path.StartsWith(${ '$' }gatesRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
+                ${ '$' }_.Path.StartsWith(${ '$' }roamingBinRoot, [System.StringComparison]::OrdinalIgnoreCase)
             )
         } | Stop-Process -Force -ErrorAction SilentlyContinue
         Write-Output 'GATES_SERVICE_STATE=restarting'
@@ -325,6 +335,10 @@ internal fun buildInstallScript(
         ${ '$' }stage = 'install_service'
         ${ '$' }winswExit = Invoke-GatesNative ${psSingleQuoted(assets.wrapper.absolutePath)} @('install')
         if (${ '$' }winswExit -ne 0) { throw 'winsw_install_failed' }
+    }
+    if (${ '$' }forceRestartService -and -not ${if (allowSessionRestore) "\$true" else "\$false"} -and
+        -not (Test-Path -LiteralPath (Join-Path ${'$'}serviceDir 'standing-protection.json'))) {
+        Remove-Item -LiteralPath (Join-Path ${'$'}serviceDir 'active.json'), (Join-Path ${'$'}serviceDir 'runtime-config.json') -Force -ErrorAction SilentlyContinue
     }
     if (-not ${if (allowSessionRestore) "\$true" else "\$false"} -and
         (Test-Path -LiteralPath (Join-Path ${'$'}serviceDir 'active.json'))) {

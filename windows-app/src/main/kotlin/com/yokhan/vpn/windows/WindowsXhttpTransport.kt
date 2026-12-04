@@ -42,6 +42,19 @@ private const val WINDOWS_XHTTP_BIND_REQUIRED =
  * is a transport invariant, not a user preference, so an active XHTTP route
  * without a concrete interface fails closed instead of risking a loop.
  */
+internal fun isWindowsTunInterfaceAlias(
+    interfaceName: String?,
+    tunInterfaceName: String? = null,
+): Boolean {
+    val candidate = interfaceName?.trim().orEmpty()
+    if (candidate.isEmpty()) return false
+    val tun = tunInterfaceName?.trim().orEmpty()
+    if (tun.isNotEmpty() && (candidate.equals(tun, ignoreCase = true) || candidate.startsWith("$tun-", ignoreCase = true))) {
+        return true
+    }
+    return candidate.equals("GATES", ignoreCase = true) || candidate.startsWith("GATES-", ignoreCase = true)
+}
+
 internal fun requireWindowsXhttpBind(
     bind: WindowsXhttpBind?,
     tunInterfaceName: String? = null,
@@ -49,7 +62,7 @@ internal fun requireWindowsXhttpBind(
     val physical = requireNotNull(bind?.takeIf { !it.interfaceName.isNullOrBlank() }) {
         WINDOWS_XHTTP_BIND_REQUIRED
     }
-    require(tunInterfaceName.isNullOrBlank() || !physical.interfaceName.equals(tunInterfaceName, ignoreCase = true)) {
+    require(!isWindowsTunInterfaceAlias(physical.interfaceName, tunInterfaceName)) {
         WINDOWS_XHTTP_BIND_REQUIRED
     }
     return physical

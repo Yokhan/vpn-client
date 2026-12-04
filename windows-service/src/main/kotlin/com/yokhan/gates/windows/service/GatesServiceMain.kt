@@ -98,6 +98,9 @@ private fun runService() {
                     paths.dataDirectory.resolve("connectivity"),
                     incidentStore = WindowsIncidentStore(paths.dataDirectory.resolve("connectivity").resolve("incidents")),
                 ),
+                onUnhealthyTunnel = { sessionId ->
+                    runCatching { supervisor.requestUnhealthyRestart(sessionId) }
+                },
             )
             own(connectivity) { it.endSession() }
             val connectivityProbeExecutor = own(
@@ -105,7 +108,7 @@ private fun runService() {
                     Thread(task, "gates-connectivity-probes").apply { isDaemon = true }
                 },
             ) { it.shutdownNow() }
-            connectivityProbeExecutor.scheduleWithFixedDelay(connectivity::sample, 5, 60, TimeUnit.SECONDS)
+            connectivityProbeExecutor.scheduleWithFixedDelay(connectivity::sample, 10, 30, TimeUnit.SECONDS)
             val connectivityObserverExecutor = own(
                 Executors.newSingleThreadScheduledExecutor { task ->
                     Thread(task, "gates-connectivity-observer").apply { isDaemon = true }

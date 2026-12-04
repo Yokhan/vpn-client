@@ -997,7 +997,23 @@ class WindowsRuntimeController(
             }
         }
         if (saved.exitCode == 0 && switchedFromBootstrap) {
-            revokeBootstrapAccessBestEffort(readConfig())
+            if (isBootstrapTunnelRunning()) {
+                val upgradedConfig = readConfig()
+                val regen = generateConfig()
+                if (regen.exitCode == 0) {
+                    if (allowRuntimeServiceDelegation && runtimeService.health().isRunningServiceTunnel()) {
+                        runCatching { startThroughRuntimeService() }
+                    } else if (isManagedProcessRunning(managedProcessId(), managedProcess())) {
+                        runCatching {
+                            stop()
+                            connect(allowAccountSync = false)
+                        }
+                    }
+                }
+                revokeBootstrapAccessBestEffort(upgradedConfig)
+            } else {
+                revokeBootstrapAccessBestEffort(readConfig())
+            }
         }
         return saved
     }
@@ -2293,7 +2309,7 @@ class WindowsRuntimeController(
                 } ?: return RuntimeCommandResult(1, "Нет свободного локального порта для XHTTP sidecar.")
                 val bind = resolvedPhysicalBind?.let { WindowsXhttpBind(it.interfaceName, it.ipv4) }
                 val bindInterface = bind?.interfaceName?.takeIf { it.isNotBlank() }
-                if (bindInterface == null || bindInterface.equals(appConfig.tunInterfaceName, ignoreCase = true)) {
+                if (bindInterface == null || isWindowsTunInterfaceAlias(bindInterface, appConfig.tunInterfaceName)) {
                     return RuntimeCommandResult(
                         1,
                         "XHTTP в режиме TUN требует Physical bind к физическому интерфейсу (не TUN).",
@@ -2395,6 +2411,18 @@ class WindowsRuntimeController(
         cachedAutoPhysicalBind = null
         val initialConfig = readConfig()
         if (allowRuntimeServiceDelegation && runtimeService.health().isRunningServiceTunnel()) {
+            val staleBootstrapRunning = !isBootstrapProfile(initialConfig) &&
+                generatedConfigFile.isFile &&
+                runCatching {
+                    JsonParser.parseString(generatedConfigFile.readText(StandardCharsets.UTF_8))
+                        .asJsonObject.getAsJsonObject("route")?.get("final")?.asString == "block"
+                }.getOrDefault(false)
+            if (staleBootstrapRunning) {
+                val regen = generateConfig()
+                if (regen.exitCode == 0) {
+                    return startThroughRuntimeService()
+                }
+            }
             if (initialConfig.killSwitchEnabled && parseWindowsProtectionState(runtimeService.protectionStatus()) != WindowsProtectionState.ARMED) {
                 return RuntimeCommandResult(1, "GATES_PROTECTION_NOT_ARMED")
             }
@@ -4042,6 +4070,9 @@ class WindowsRuntimeController(
                     server.addProperty("type", "tcp")
                     server.addProperty("server", "1.1.1.1")
                     server.remove("path")
+                    server.remove("server_port")
+                    server.remove("tls")
+                    server.remove("headers")
                     server.addProperty("detour", finalRoute)
                 }
             }
@@ -4208,6 +4239,20 @@ class WindowsRuntimeController(
 
     private fun normalizeAppRouteRules(route: JsonObject, config: WindowsAppConfig) {
         val rules = route.getAsJsonArray("rules") ?: JsonArray()
+        val protocolLeading = JsonArray()
+        val tail = JsonArray()
+        rules.forEach { element ->
+            val rule = element.takeIf { it.isJsonObject }?.asJsonObject
+            val action = rule?.get("action")?.takeIf { it.isJsonPrimitive }?.asString
+            if (action == "sniff" || action == "hijack-dns") {
+                protocolLeading.add(element)
+                return@forEach
+            }
+            val blockedByQuicToggle = rule != null && !config.blockQuic && isUpstreamQuicBlockRule(rule)
+            if (!blockedByQuicToggle && (!config.wholeTrafficMode || rule == null || shouldKeepUpstreamRuleForWholeTraffic(rule))) {
+                tail.add(element)
+            }
+        }
         val prepend = JsonArray()
         if (config.blockQuic) {
             prepend.add(windowsQuicRejectRule())
@@ -4218,14 +4263,11 @@ class WindowsRuntimeController(
         windowsRuBypassRouteRules(config).forEach { prepend.add(it) }
         if (config.killSwitchEnabled) prepend.add(localBaseRule)
         val merged = JsonArray()
+        // Keep protocol sniff + DNS hijack first so process/domain rules never swallow TUN DNS (port 53)
+        // or run before SNI/Host sniffing has populated connection domains.
+        protocolLeading.forEach { merged.add(it) }
         prepend.forEach { merged.add(it) }
-        rules.forEach { element ->
-            val rule = element.takeIf { it.isJsonObject }?.asJsonObject
-            val blockedByQuicToggle = rule != null && !config.blockQuic && isUpstreamQuicBlockRule(rule)
-            if (!blockedByQuicToggle && (!config.wholeTrafficMode || rule == null || shouldKeepUpstreamRuleForWholeTraffic(rule))) {
-                merged.add(element)
-            }
-        }
+        tail.forEach { merged.add(it) }
         route.add("rules", merged)
         route.addProperty("find_process", true)
     }
@@ -4341,14 +4383,28 @@ class WindowsRuntimeController(
     private fun detectPhysicalBindTargetFromPowerShell(): PhysicalBindTarget? {
         val script = """
             ${'$'}ErrorActionPreference = 'SilentlyContinue'
+            ${'$'}excluded = '(?i)^gates(${'$'}|-)|neko|tun|tap|wintun|wireguard|tailscale|zerotier|vpn|loopback|docker|hyper-v|vmware|vbox|radmin|hamachi|bluetooth|vethernet'
+            ${'$'}ifMetrics = @{}
+            Get-NetIPInterface -AddressFamily IPv4 | ForEach-Object { ${'$'}ifMetrics[[int]${'$'}_.InterfaceIndex] = [int]${'$'}_.InterfaceMetric }
+            ${'$'}routeMetrics = @{}
+            Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 | ForEach-Object {
+              ${'$'}idx = [int]${'$'}_.InterfaceIndex
+              ${'$'}m = [int]${'$'}_.RouteMetric + ${'$'}(if (${'$'}ifMetrics.ContainsKey(${'$'}idx)) { ${'$'}ifMetrics[${'$'}idx] } else { 0 })
+              if (-not ${'$'}routeMetrics.ContainsKey(${'$'}idx) -or ${'$'}m -lt ${'$'}routeMetrics[${'$'}idx]) { ${'$'}routeMetrics[${'$'}idx] = ${'$'}m }
+            }
             ${'$'}row = Get-NetIPConfiguration |
               Where-Object {
                 ${'$'}_.NetAdapter.Status -eq 'Up' -and
                 ${'$'}_.IPv4Address -and
                 ${'$'}_.IPv4DefaultGateway -and
-                ${'$'}_.InterfaceAlias -notmatch '(?i)neko|tun|tap|wintun|wireguard|tailscale|zerotier|vpn|loopback|docker|hyper-v|vmware|vbox'
+                ${'$'}_.InterfaceAlias -notmatch ${'$'}excluded
               } |
-              Sort-Object @{ Expression = { ${'$'}_.NetAdapter.InterfaceMetric }; Ascending = ${'$'}true }, InterfaceAlias |
+              Sort-Object @{ Expression = {
+                ${'$'}idx = [int]${'$'}_.InterfaceIndex
+                if (${'$'}routeMetrics.ContainsKey(${'$'}idx)) { ${'$'}routeMetrics[${'$'}idx] }
+                elseif (${'$'}ifMetrics.ContainsKey(${'$'}idx)) { ${'$'}ifMetrics[${'$'}idx] + 10000 }
+                else { 999999 }
+              }; Ascending = ${'$'}true }, InterfaceAlias |
               Select-Object -First 1
             if (${'$'}row) {
               [pscustomobject]@{
@@ -4413,6 +4469,7 @@ class WindowsRuntimeController(
     private fun isExcludedInterfaceName(name: String?, displayName: String?): Boolean {
         val text = listOfNotNull(name, displayName).joinToString(" ").lowercase()
         return listOf(
+            "gates",
             "neko",
             "tun",
             "tap",
@@ -4424,8 +4481,12 @@ class WindowsRuntimeController(
             "loopback",
             "docker",
             "hyper-v",
+            "vethernet",
             "vmware",
             "vbox",
+            "radmin",
+            "hamachi",
+            "bluetooth",
         ).any { it in text }
     }
 

@@ -126,7 +126,7 @@ class WindowsRuBypassTest {
         )
         root.resolve("runtime").mkdirs()
         root.resolve("runtime/subscription.singbox.json").writeText(
-            """{"dns":{"servers":[{"type":"https","tag":"proxy-dns","server":"1.1.1.1","path":"/dns-query","detour":"bridge"},{"type":"udp","tag":"direct-dns","server":"77.88.8.8"}]},"inbounds":[{"type":"tun","tag":"tun-in"}],"outbounds":[{"type":"direct","tag":"direct"},{"type":"block","tag":"block"},{"type":"vless","tag":"bridge","server":"203.0.113.10","server_port":443,"uuid":"00000000-0000-4000-8000-000000000001"}],"route":{"rules":[{"network":["udp"],"port":[443],"outbound":"block"}]}}""",
+            """{"dns":{"servers":[{"type":"https","tag":"proxy-dns","server":"1.1.1.1","server_port":443,"path":"/dns-query","tls":{"enabled":true},"headers":{"Accept":"application/dns-message"},"detour":"bridge"},{"type":"udp","tag":"direct-dns","server":"77.88.8.8"}]},"inbounds":[{"type":"tun","tag":"tun-in"}],"outbounds":[{"type":"direct","tag":"direct"},{"type":"block","tag":"block"},{"type":"vless","tag":"bridge","server":"203.0.113.10","server_port":443,"uuid":"00000000-0000-4000-8000-000000000001"}],"route":{"rules":[{"action":"sniff","timeout":"1s"},{"protocol":"dns","action":"hijack-dns"},{"port":[53],"action":"hijack-dns"},{"network":["udp"],"port":[443],"outbound":"block"}]}}""",
             StandardCharsets.UTF_8,
         )
 
@@ -141,7 +141,13 @@ class WindowsRuBypassTest {
         assertEquals("tcp", proxyDns.get("type").asString)
         assertEquals("1.1.1.1", proxyDns.get("server").asString)
         assertTrue(!proxyDns.has("path"))
+        assertTrue(!proxyDns.has("server_port"))
+        assertTrue(!proxyDns.has("tls"))
+        assertTrue(!proxyDns.has("headers"))
         val rules = parsed.getAsJsonObject("route").getAsJsonArray("rules")
+        assertEquals("sniff", rules[0].asJsonObject.get("action")?.asString)
+        assertEquals("hijack-dns", rules[1].asJsonObject.get("action")?.asString)
+        assertEquals("hijack-dns", rules[2].asJsonObject.get("action")?.asString)
         assertTrue(rules.none {
             it.isJsonObject && it.asJsonObject.get("outbound")?.asString == "block" &&
                 it.asJsonObject.getAsJsonArray("network")?.any { n -> n.asString == "udp" } == true

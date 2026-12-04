@@ -70,9 +70,16 @@ fun gatesVpnServiceIsRunning(): Boolean {
     if (!completed) process.destroyForcibly()
     runCatching { reader.join(SCM_QUERY_TIMEOUT_MILLIS) }
     if (!completed || reader.isAlive || output.size() > MAX_SCM_OUTPUT_BYTES) return true
-    val text = output.toString(UTF_8)
+    val exitCode = runCatching { process.exitValue() }.getOrDefault(-1)
+    return parseScQueryServiceRunning(exitCode, output.toString(UTF_8))
+}
+
+internal fun parseScQueryServiceRunning(exitCode: Int, text: String): Boolean {
+    if (exitCode == SCM_SERVICE_NOT_INSTALLED) return false
     if (text.contains("FAILED 1060", ignoreCase = true)) return false
-    val state = Regex("(?im)^\\s*STATE\\s*:\\s*(\\d+)\\b").find(text)?.groupValues?.get(1)?.toIntOrNull()
+    val state = Regex("(?im):\\s*(\\d+)\\s+(?:STOPPED|START_PENDING|STOP_PENDING|RUNNING|CONTINUE_PENDING|PAUSE_PENDING|PAUSED)\\b")
+        .find(text)?.groupValues?.get(1)?.toIntOrNull()
+        ?: Regex("(?im)^\\s*STATE\\s*:\\s*(\\d+)\\b").find(text)?.groupValues?.get(1)?.toIntOrNull()
         ?: return true
     return state != SCM_STOPPED
 }
@@ -101,3 +108,4 @@ private const val PROTECTION_ARCHIVE_DIRECTORY = "protection-archive"
 private const val SCM_QUERY_TIMEOUT_MILLIS = 3_000L
 private const val MAX_SCM_OUTPUT_BYTES = 8 * 1024
 private const val SCM_STOPPED = 1
+private const val SCM_SERVICE_NOT_INSTALLED = 1060

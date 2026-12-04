@@ -116,6 +116,7 @@ class WindowsXhttpTransportTest {
             WindowsXhttpBind(),
             WindowsXhttpBind(interfaceName = " "),
             WindowsXhttpBind(interfaceName = WindowsAppConfig().tunInterfaceName),
+            WindowsXhttpBind(interfaceName = "GATES-a1b2c3d4e5f6"),
         ).forEach { bind ->
             val failure = assertFails {
                 applyWindowsXhttpTransport(

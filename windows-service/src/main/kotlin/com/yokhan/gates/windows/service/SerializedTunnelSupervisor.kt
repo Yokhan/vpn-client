@@ -433,6 +433,26 @@ class SerializedTunnelSupervisor(
         if (liveOwnedChild() == null) TunnelSupervisorState.STOPPED else TunnelSupervisorState.RUNNING
     }
 
+    /**
+     * Stops a wedged active tunnel whose data-plane probes repeatedly failed so
+     * [reconcile] cleanly relaunches sing-box and the XHTTP sidecar with the same
+     * desired configuration (preserving WFP fail-closed protection when armed).
+     */
+    fun requestUnhealthyRestart(sessionId: String): Boolean = synchronized(lock) {
+        if (shuttingDown) return@synchronized false
+        if (activeConfig == null || diagnosticSessionId != sessionId) return@synchronized false
+        if (liveOwnedChild() == null) return@synchronized false
+        if (activeConfig?.protection != null || ownedChildConfig?.protection != null) {
+            runCatching(launcher::blockProtection)
+        }
+        val result = stopOwnedChild()
+        if (result == TunnelStopResult.StopRequested) {
+            return@synchronized false
+        }
+        nextRestartAtMillis = 0L
+        true
+    }
+
     fun diagnosticsSnapshot(): TunnelDiagnosticSnapshot? = synchronized(lock) {
         val desired = activeConfig ?: return@synchronized null
         val child = liveOwnedChild()

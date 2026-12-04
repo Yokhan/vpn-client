@@ -242,4 +242,44 @@ class ConnectivityMonitorTest {
         assertEquals(ProbeOutcome.UNAVAILABLE, parseConnectivityCurl(DiagnosticTarget.GSTATIC, 0, "malformed").outcome)
         assertEquals(ProbeOutcome.UNAVAILABLE, parseConnectivityCurl(DiagnosticTarget.GSTATIC, 0, "204 NaN 0 0 0").outcome)
     }
+
+    @Test
+    fun triggersBoundedSelfHealAfterConsecutiveSystemPathFailures() {
+        var nowMono = 10_000L
+        val healedSessions = mutableListOf<String>()
+        var failSystem = true
+        val monitor = ConnectivityMonitor(
+            snapshot = { TunnelDiagnosticSnapshot(session, true, config) },
+            runner = { target, port ->
+                if (port != null || !failSystem) ConnectivityProbe(ProbeOutcome.SUCCESS, target, httpStatus = 204)
+                else ConnectivityProbe(ProbeOutcome.FAILURE, target, curlExit = 28)
+            },
+            history = ConnectivityHistory(Files.createTempDirectory("gates-self-heal")),
+            monotonicMillis = { nowMono },
+            onUnhealthyTunnel = { healedSessions += it },
+            unhealthyFailureThreshold = 2,
+            unhealthyRestartCooldownMillis = 60_000L,
+        )
+
+        monitor.sample()
+        assertEquals(emptyList(), healedSessions)
+        monitor.sample()
+        assertEquals(listOf(session), healedSessions)
+
+        // Cooldown prevents restart loops while the network stays down.
+        nowMono += 10_000L
+        monitor.sample()
+        monitor.sample()
+        assertEquals(listOf(session), healedSessions)
+
+        // A healthy probe resets consecutive failures; after cooldown, 2 new failures heal again.
+        failSystem = false
+        nowMono += 60_000L
+        monitor.sample()
+        failSystem = true
+        monitor.sample()
+        assertEquals(listOf(session), healedSessions)
+        monitor.sample()
+        assertEquals(listOf(session, session), healedSessions)
+    }
 }

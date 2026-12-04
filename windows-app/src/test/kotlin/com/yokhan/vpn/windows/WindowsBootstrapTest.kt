@@ -559,6 +559,49 @@ class WindowsBootstrapTest {
         assertTrue(connectResult.exitCode != 0)
     }
 
+    @Test
+    fun upgradingFromActiveBootstrapServiceTunnelReloadsPersonalRoute() = runBlocking {
+        val root = Files.createTempDirectory("gates-bootstrap-reload-").toFile()
+        val startedPayloads = mutableListOf<String>()
+        val fakeService = object : WindowsRuntimeControl {
+            override fun health() = RuntimeCommandResult(0, "RUNNING")
+            override fun protectionStatus() = RuntimeCommandResult(0, "DISABLED")
+            override fun startTunnel(configJson: String): RuntimeCommandResult {
+                startedPayloads += configJson
+                return RuntimeCommandResult(0, "RESTARTED")
+            }
+            override fun stop() = RuntimeCommandResult(0, "STOPPED")
+        }
+        val http = MockHttpClient { request, _ ->
+            if (request.uri().toString().endsWith("/api/bootstrap/revoke")) 200 to """{"revoked":1}"""
+            else 404 to "{}"
+        }
+        val controller = WindowsRuntimeController(
+            allowRuntimeServiceDelegation = true,
+            appDir = root,
+            runtimeService = fakeService,
+            prepareRuntimeService = { RuntimeCommandResult(0, "ok") },
+            validateGeneratedConfig = { RuntimeCommandResult(0, "ok") },
+            authHttpClient = http,
+        )
+        assertEquals(
+            0,
+            controller.storeImportedProfile(
+                source = "bootstrap",
+                json = PLAIN_PROFILE,
+                subscriptionUrl = "$GATES_CLOAK_APP_API_BASE_URL/api/bootstrap/sub/tok123",
+                bootstrapExpiresAtEpochMillis = System.currentTimeMillis() + 600_000L,
+            ).exitCode,
+        )
+        assertEquals(0, startedPayloads.size)
+
+        val upgraded = controller.storeImportedProfile("account", PLAIN_PROFILE)
+        assertEquals(0, upgraded.exitCode, upgraded.output)
+        assertEquals(1, startedPayloads.size)
+        val reloaded = JsonParser.parseString(startedPayloads.single()).asJsonObject
+        assertEquals("bridge", reloaded.getAsJsonObject("route").get("final").asString)
+    }
+
     private class MockHttpClient(
         private val respond: (HttpRequest, String) -> Pair<Int, String>,
     ) : HttpClient() {

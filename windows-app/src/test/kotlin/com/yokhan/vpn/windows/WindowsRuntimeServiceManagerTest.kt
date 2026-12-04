@@ -157,4 +157,25 @@ class WindowsRuntimeServiceManagerTest {
         assertEquals(GatesRuntimeLauncherCommand.NOT_SERVICE,
             classifyGatesRuntimeLauncherArgs(listOf("--runtime-service-extra")))
     }
+
+    @Test
+    fun forcedRepairClearsStaleActiveStateChecksRuntimeBinariesAndAllowsTokenRecovery() {
+        val script = buildInstallScript(
+            WindowsRuntimeServiceAssets(
+                wrapper = File("C:/Program Files/GATES/app/resources/gates-service/Gates.Service.exe"),
+                jar = File("C:/Program Files/GATES/app/resources/gates-service/Gates.Service.jar"),
+                configuration = File("C:/Program Files/GATES/app/resources/gates-service/Gates.Service.xml"),
+            ),
+            "S-1-5-21-1-2-3-1001",
+            allowSessionRestore = false,
+            forceRestart = true,
+        )
+
+        assertTrue(script.contains("if (-not \$tokenIsValid -and -not \$forceRestartService)"))
+        assertTrue(script.contains("'sing-box.exe', 'xray.exe', 'xray.sha256'"))
+        assertTrue(script.contains("GATES\\bin\\"))
+        val clearIdx = script.indexOf("Remove-Item -LiteralPath (Join-Path \$serviceDir 'active.json')")
+        val guardIdx = script.indexOf("if (-not \$false -and")
+        assertTrue(clearIdx >= 0 && clearIdx < guardIdx)
+    }
 }

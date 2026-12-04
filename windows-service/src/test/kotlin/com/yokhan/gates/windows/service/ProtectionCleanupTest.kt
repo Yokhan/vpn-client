@@ -69,6 +69,22 @@ class ProtectionCleanupTest {
         assertTrue(backend.closed)
     }
 
+    @Test
+    fun parsesLocalizedScQueryOutputAcrossRussianAndEnglishWindows() {
+        val ruStopped = "ИМЯ_СЛУЖБЫ: GatesVpn\n        СОСТОЯНИЕ              : 1  STOPPED\n"
+        val ruRunning = "ИМЯ_СЛУЖБЫ: GatesVpn\n        СОСТОЯНИЕ              : 4  RUNNING\n"
+        val enStopped = "SERVICE_NAME: GatesVpn\n        STATE              : 1  STOPPED\n"
+        val enRunning = "SERVICE_NAME: GatesVpn\n        STATE              : 4  RUNNING\n"
+
+        assertFalse(parseScQueryServiceRunning(0, ruStopped))
+        assertTrue(parseScQueryServiceRunning(0, ruRunning))
+        assertFalse(parseScQueryServiceRunning(0, enStopped))
+        assertTrue(parseScQueryServiceRunning(0, enRunning))
+        assertFalse(parseScQueryServiceRunning(1060, "ОШИБКА 1060"))
+        assertFalse(parseScQueryServiceRunning(1, "OpenService FAILED 1060"))
+        assertTrue(parseScQueryServiceRunning(0, "unexpected garbage"))
+    }
+
     private fun withPaths(block: (WindowsServicePaths) -> Unit) {
         val directory = Files.createTempDirectory("gates-protection-cleanup-")
         try {

@@ -119,6 +119,19 @@
       Impersonate="no"
       Return="ignore" />
 
+    <!-- On full uninstall (not upgrade), disarm WFP protection, remove GatesVpn service, and clear persisted active tunnel state before files are deleted. -->
+    <CustomAction
+      Id="SetCleanupGatesOnUninstall"
+      Property="CleanupGatesOnUninstall"
+      Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command &quot;$exe = Join-Path '[INSTALLDIR]' 'GATES.exe'; $svcExe = Join-Path '[INSTALLDIR]' 'app\resources\gates-service\Gates.Service.exe'; if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -ArgumentList '--runtime-service','--cleanup-protection' -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue }; if (Test-Path -LiteralPath $svcExe) { Start-Process -FilePath $svcExe -ArgumentList 'uninstall' -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue }; if (Get-Service -Name GatesVpn -ErrorAction SilentlyContinue) { Start-Process -FilePath sc.exe -ArgumentList 'delete GatesVpn' -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue }; $sd = Join-Path $env:ProgramData 'GATES\Service'; Remove-Item -LiteralPath (Join-Path $sd 'active.json'),(Join-Path $sd 'runtime-config.json'),(Join-Path $sd 'standing-protection.json') -Force -ErrorAction SilentlyContinue&quot;" />
+    <CustomAction
+      Id="CleanupGatesOnUninstall"
+      BinaryKey="WixCA"
+      DllEntry="WixQuietExec64"
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
     <!-- Restore GatesVpn failure-restart and start the service cleanly after all files and upgrades complete. -->
     <CustomAction
       Id="SetStartGatesRuntime"
@@ -165,7 +178,9 @@
       <Custom Action="CloseGatesTrayUi" Before="InstallValidate" />
       <Custom Action="SetStopGatesRuntime" After="InstallInitialize" />
       <Custom Action="StopGatesRuntime" After="SetStopGatesRuntime" />
-      <InstallExecute After="StopGatesRuntime" />
+      <Custom Action="SetCleanupGatesOnUninstall" After="StopGatesRuntime">REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="CleanupGatesOnUninstall" After="SetCleanupGatesOnUninstall">REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <InstallExecute After="CleanupGatesOnUninstall" />
       <RemoveExistingProducts After="InstallExecute" />
       <Custom Action="SetStartGatesRuntime" After="PublishProduct">NOT (REMOVE=&quot;ALL&quot;)</Custom>
       <Custom Action="StartGatesRuntime" After="SetStartGatesRuntime">NOT (REMOVE=&quot;ALL&quot;)</Custom>
