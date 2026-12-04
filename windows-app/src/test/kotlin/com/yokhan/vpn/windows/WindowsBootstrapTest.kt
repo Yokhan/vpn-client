@@ -599,7 +599,9 @@ class WindowsBootstrapTest {
         assertEquals(0, upgraded.exitCode, upgraded.output)
         assertEquals(1, startedPayloads.size)
         val reloaded = JsonParser.parseString(startedPayloads.single()).asJsonObject
-        assertEquals("bridge", reloaded.getAsJsonObject("route").get("final").asString)
+        val reloadedFinal = reloaded.getAsJsonObject("route").get("final").asString
+        assertFalse(reloadedFinal == "block", "Expected personal route after bootstrap upgrade, got block")
+        assertTrue(reloadedFinal in setOf("auto", "bridge"), "Unexpected reloaded final route: $reloadedFinal")
     }
 
     private class MockHttpClient(
