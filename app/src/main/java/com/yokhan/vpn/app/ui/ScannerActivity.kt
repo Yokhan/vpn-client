@@ -1,4 +1,4 @@
-﻿package com.yokhan.gates.app.ui
+package com.yokhan.gates.app.ui
 
 import android.Manifest
 import android.content.Intent
@@ -60,10 +60,11 @@ class ScannerActivity : ThemedActivity(), CameraScan.OnScanResultCallback {
     private lateinit var cameraScan: CameraScan
     private val torchEnabled = mutableStateOf(false)
 
-    private val importCodeFile = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) {
+    private val importCodeFile = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (uris.isNullOrEmpty()) return@registerForActivityResult
         runOnDefaultDispatcher {
             try {
-                it.forEachTry { uri ->
+                uris.forEachTry { uri ->
                     val bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                         ImageDecoder.decodeBitmap(
                             ImageDecoder.createSource(contentResolver, uri),
@@ -76,15 +77,18 @@ class ScannerActivity : ThemedActivity(), CameraScan.OnScanResultCallback {
                         MediaStore.Images.Media.getBitmap(contentResolver, uri)
                     }
                     val result = CodeUtils.parseCodeResult(bitmap)
-                    onMainDispatcher {
-                        onScanResultCallback(result, true)
-                    }
+                    processScanResult(result)
                 }
-                finish()
             } catch (e: Exception) {
                 Logs.w(e)
                 onMainDispatcher {
                     Toast.makeText(app, e.readableMessage, Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                onMainDispatcher {
+                    if (!isFinishing && !isDestroyed) {
+                        finish()
+                    }
                 }
             }
         }
@@ -110,7 +114,7 @@ class ScannerActivity : ThemedActivity(), CameraScan.OnScanResultCallback {
             title = stringResource(R.string.add_profile_methods_scan_qr_code),
             systemLabel = stringResource(R.string.dashboard_system_label),
             spaceActive = DataStore.serviceState.isSpaceActive(),
-            onMenuClick = ::finish,
+            onBack = ::finish,
         ) { colors, typography ->
             Box(
                 modifier = Modifier
@@ -163,46 +167,55 @@ class ScannerActivity : ThemedActivity(), CameraScan.OnScanResultCallback {
     }
 
     override fun onScanResultCallback(result: Result?): Boolean {
-        return onScanResultCallback(result, false)
-    }
-
-    private fun onScanResultCallback(result: Result?, multi: Boolean): Boolean {
-        if (!multi && finished.getAndSet(true)) return true
-        if (!multi) finish()
+        if (finished.getAndSet(true)) return true
         runOnDefaultDispatcher {
             try {
-                val text = result?.text ?: throw Exception("QR code not found")
-                val results = RawUpdater.parseRaw(text)
-                if (!results.isNullOrEmpty()) {
-                    val currentGroupId = DataStore.ensureSelectedGroupForImport()
-                    if (DataStore.selectedGroup != currentGroupId) {
-                        DataStore.selectedGroup = currentGroupId
-                    }
-
-                    for (profile in results) {
-                        ProfileManager.createProfile(currentGroupId, profile)
-                        importedN.addAndGet(1)
-                    }
-                } else {
-                    onMainDispatcher {
-                        Toast.makeText(app, R.string.action_import_err, Toast.LENGTH_SHORT).show()
-                    }
-                }
-            } catch (e: SubscriptionFoundException) {
-                startActivity(Intent(this@ScannerActivity, MainActivity::class.java).apply {
-                    action = Intent.ACTION_VIEW
-                    data = e.link.toUri()
-                })
-            } catch (e: Throwable) {
-                Logs.w(e)
+                processScanResult(result)
+            } finally {
                 onMainDispatcher {
-                    var text = getString(R.string.action_import_err)
-                    text += "\n" + e.readableMessage
-                    Toast.makeText(app, text, Toast.LENGTH_SHORT).show()
+                    if (!isFinishing && !isDestroyed) {
+                        finish()
+                    }
                 }
             }
         }
         return true
+    }
+
+    private suspend fun processScanResult(result: Result?) {
+        try {
+            val text = result?.text ?: throw Exception("QR-код не найден")
+            val results = RawUpdater.parseRaw(text)
+            if (!results.isNullOrEmpty()) {
+                val currentGroupId = DataStore.ensureSelectedGroupForImport()
+                if (DataStore.selectedGroup != currentGroupId) {
+                    DataStore.selectedGroup = currentGroupId
+                }
+
+                for (profile in results) {
+                    ProfileManager.createProfile(currentGroupId, profile)
+                    importedN.addAndGet(1)
+                }
+            } else {
+                onMainDispatcher {
+                    Toast.makeText(app, R.string.action_import_err, Toast.LENGTH_SHORT).show()
+                }
+            }
+        } catch (e: SubscriptionFoundException) {
+            onMainDispatcher {
+                startActivity(Intent(this@ScannerActivity, MainActivity::class.java).apply {
+                    action = Intent.ACTION_VIEW
+                    data = e.link.toUri()
+                })
+            }
+        } catch (e: Throwable) {
+            Logs.w(e)
+            onMainDispatcher {
+                var text = getString(R.string.action_import_err)
+                text += "\n" + e.readableMessage
+                Toast.makeText(app, text, Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun initCameraScan(previewView: PreviewView) {
@@ -265,9 +278,10 @@ class ScannerActivity : ThemedActivity(), CameraScan.OnScanResultCallback {
     override fun onDestroy() {
         releaseCamera()
         super.onDestroy()
-        if (importedN.get() > 0) {
-            var text = getString(R.string.action_import_msg)
-            text += "\n" + importedN.get() + " profile(s)"
+        val count = importedN.get()
+        if (count > 0) {
+            val text = getString(R.string.action_import_msg) + "\n" +
+                resources.getQuantityString(R.plurals.added, count, count)
             Toast.makeText(app, text, Toast.LENGTH_LONG).show()
         }
     }

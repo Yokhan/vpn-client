@@ -1,4 +1,4 @@
-﻿package com.yokhan.gates.app.ui
+package com.yokhan.gates.app.ui
 
 import android.os.Bundle
 import android.view.View
@@ -55,7 +55,6 @@ class RouteHubFragment : YokhanComposeRouteFragment() {
             title = stringResource(R.string.route_hub_title),
             systemLabel = stringResource(R.string.dashboard_system_label),
             spaceActive = spaceActive,
-            onMenuClick = { (activity as? MainActivity)?.openNavigationMenu() },
         ) { colors, typography ->
             YokhanRouteCard(
                 title = stringResource(R.string.route_hub_overview_title),
@@ -158,10 +157,11 @@ class RouteHubFragment : YokhanComposeRouteFragment() {
     }
 
     private fun countRouteAssets(): Int {
-        val filesDir = requireContext().filesDir
+        val ctx = context ?: return 0
+        val rootDir = ctx.getExternalFilesDir(null) ?: ctx.filesDir
         var count = 0
-        if (File(filesDir, "geoip.db").isFile) count++
-        if (File(filesDir, "geosite.db").isFile) count++
+        if (File(rootDir, "geoip.db").isFile) count++
+        if (File(rootDir, "geosite.db").isFile) count++
         return count
     }
 

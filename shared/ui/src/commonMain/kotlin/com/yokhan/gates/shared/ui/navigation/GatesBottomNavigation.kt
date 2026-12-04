@@ -14,6 +14,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -58,17 +59,32 @@ fun GatesBottomNavigation(
         contentAlignment = Alignment.Center,
     ) {
         val wideDesktop = maxWidth >= YokhanLayout.DesktopCompanionBreakpoint
+        val compactFiveTab = !wideDesktop && maxWidth < 380.dp && items.size >= 5
         val railMaxWidth = if (wideDesktop) YokhanLayout.DesktopNavMaxWidth else YokhanLayout.ReadableMaxWidth
         val railHeight = if (wideDesktop) 62.dp else GatesNavigationTokens.RailHeight
-        val titleFontSize = if (wideDesktop) 11.sp else 9.sp
+        val titleFontSize = when {
+            wideDesktop -> 11.sp
+            compactFiveTab -> 8.5.sp
+            else -> 9.sp
+        }
         val titleLineHeight = if (wideDesktop) 12.sp else 10.sp
-        val itemSpacing = if (wideDesktop) 6.dp else 3.dp
+        val itemSpacing = when {
+            wideDesktop -> 6.dp
+            compactFiveTab -> 2.dp
+            else -> 3.dp
+        }
+        val itemHorizontalPadding = when {
+            wideDesktop -> 6.dp
+            compactFiveTab -> 2.dp
+            else -> 4.dp
+        }
 
         Row(
             Modifier
                 .fillMaxWidth()
                 .widthIn(max = railMaxWidth)
-                .height(railHeight)
+                .heightIn(min = railHeight)
+                .height(IntrinsicSize.Min)
                 .clip(RoundedCornerShape(GatesNavigationTokens.RailRadius))
                 .background(colors.surface)
                 .border(YokhanStroke.Thin, colors.border, RoundedCornerShape(GatesNavigationTokens.RailRadius))
@@ -98,6 +114,7 @@ fun GatesBottomNavigation(
                     Modifier
                         .weight(1f)
                         .fillMaxHeight()
+                        .alpha(if (enabled) 1f else 0.42f)
                         .testTag("route.nav.${item.key.lowercase()}")
                         .clip(RoundedCornerShape(GatesNavigationTokens.ItemRadius))
                         .selectable(
@@ -112,7 +129,7 @@ fun GatesBottomNavigation(
                             },
                         )
                         .background(pillBackground)
-                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                        .padding(horizontal = itemHorizontalPadding, vertical = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
@@ -130,6 +147,8 @@ fun GatesBottomNavigation(
                         fontSize = 10.sp,
                         lineHeight = 10.sp,
                         fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.padding(top = 5.dp),
                     )
                     Text(
@@ -140,6 +159,7 @@ fun GatesBottomNavigation(
                         lineHeight = titleLineHeight,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(top = 2.dp),
                     )

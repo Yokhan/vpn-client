@@ -160,11 +160,8 @@ class BaseService {
         }
 
         override fun urlTest(): Int {
-            if (data?.proxy?.box == null) {
-                error("core not started")
-            }
+            val box = data?.proxy?.box ?: error("core not started")
 
-            val box = data!!.proxy!!.box
             fun testAny(name: String, urls: List<String>): Int {
                 var lastError: String? = null
                 for (url in urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct()) {
@@ -194,15 +191,38 @@ class BaseService {
                 ),
             )
 
-            val results = runBlocking {
-                coroutineScope {
-                    serviceChecks.map { (name, urls) ->
-                        async(Dispatchers.IO) {
-                            runCatching { testAny(name, urls) }
+            val firstSuccess = CompletableDeferred<Int>()
+            val allResults = CompletableDeferred<List<Result<Int>>>()
+            val probeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val probeJob = probeScope.launch {
+                val results = serviceChecks.map { (name, urls) ->
+                    async(Dispatchers.IO) {
+                        runCatching { testAny(name, urls) }.also { outcome ->
+                            outcome.getOrNull()?.takeIf { it > 0 }?.let { firstSuccess.complete(it) }
                         }
-                    }.awaitAll()
-                }
+                    }
+                }.awaitAll()
+                allResults.complete(results)
             }
+
+            val results = try {
+                runBlocking(Dispatchers.IO) {
+                    withTimeoutOrNull(8_500L) {
+                        val winner = launch {
+                            val latency = firstSuccess.await()
+                            allResults.complete(listOf(Result.success(latency)))
+                        }
+                        try {
+                            allResults.await()
+                        } finally {
+                            winner.cancel()
+                        }
+                    }
+                }
+            } finally {
+                probeJob.cancel()
+                probeScope.cancel()
+            } ?: error("Превышено время проверки соединения")
             val latencies = results.mapNotNull { it.getOrNull() }.filter { it > 0 }
             if (latencies.isNotEmpty()) {
                 return latencies.minOrNull() ?: 0

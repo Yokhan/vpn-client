@@ -8,12 +8,21 @@ import com.sun.jna.win32.StdCallLibrary
 import java.io.File
 
 private const val AF_INET = 2
+private const val AF_INET6 = 23
 private const val TCP_TABLE_OWNER_PID_CONNECTIONS = 4
 private const val UDP_TABLE_OWNER_PID = 1
 private const val ERROR_INSUFFICIENT_BUFFER = 122
 private const val TCP_MIB_LISTEN_STATE = 2
 private const val TCP_ROW_BYTES = 24
+private const val TCP_STATE_OFFSET = 0
+private const val TCP_PID_OFFSET = 20
+private const val TCP6_ROW_BYTES = 56
+private const val TCP6_STATE_OFFSET = 48
+private const val TCP6_PID_OFFSET = 52
 private const val UDP_ROW_BYTES = 12
+private const val UDP_PID_OFFSET = 8
+private const val UDP6_ROW_BYTES = 28
+private const val UDP6_PID_OFFSET = 24
 
 private interface IphlpapiSocketTables : StdCallLibrary {
     fun GetExtendedTcpTable(
@@ -54,8 +63,10 @@ internal data class WindowsActiveNetworkApp(
 internal object WindowsActiveConnections {
     fun query(appRoutingState: AppRoutingState, limit: Int = 24): List<WindowsActiveNetworkApp> {
         val api = IphlpapiSocketTables.INSTANCE ?: return emptyList()
-        val tcpPids = readTcpPids(api)
-        val udpPids = readUdpPids(api)
+        val tcpPids = readTcpPids(api, AF_INET, TCP_ROW_BYTES, TCP_STATE_OFFSET, TCP_PID_OFFSET) +
+            readTcpPids(api, AF_INET6, TCP6_ROW_BYTES, TCP6_STATE_OFFSET, TCP6_PID_OFFSET)
+        val udpPids = readUdpPids(api, AF_INET, UDP_ROW_BYTES, UDP_PID_OFFSET) +
+            readUdpPids(api, AF_INET6, UDP6_ROW_BYTES, UDP6_PID_OFFSET)
 
         val tcpCounts = HashMap<Long, Int>()
         tcpPids.forEach { pid -> tcpCounts[pid] = (tcpCounts[pid] ?: 0) + 1 }
@@ -109,35 +120,46 @@ internal object WindowsActiveConnections {
             .take(limit)
     }
 
-    private fun readTcpPids(api: IphlpapiSocketTables): List<Long> {
+    private fun readTcpPids(
+        api: IphlpapiSocketTables,
+        addressFamily: Int,
+        rowBytes: Int,
+        stateOffset: Int,
+        pidOffset: Int,
+    ): List<Long> {
         val mem = fetchTableWithRetry { ptr, sizeRef ->
-            api.GetExtendedTcpTable(ptr, sizeRef, false, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+            api.GetExtendedTcpTable(ptr, sizeRef, false, addressFamily, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
         } ?: return emptyList()
         if (mem.size() < 4L) return emptyList()
         val numEntries = mem.getInt(0).coerceIn(0, 8192)
         val pids = ArrayList<Long>(numEntries)
         for (i in 0 until numEntries) {
-            val offset = 4L + i.toLong() * TCP_ROW_BYTES
-            if (offset + TCP_ROW_BYTES > mem.size()) break
-            val state = mem.getInt(offset)
+            val offset = 4L + i.toLong() * rowBytes
+            if (offset + rowBytes > mem.size()) break
+            val state = mem.getInt(offset + stateOffset)
             if (state == TCP_MIB_LISTEN_STATE) continue
-            val pid = mem.getInt(offset + 20).toLong() and 0xFFFFFFFFL
+            val pid = mem.getInt(offset + pidOffset).toLong() and 0xFFFFFFFFL
             if (pid > 4L) pids.add(pid)
         }
         return pids
     }
 
-    private fun readUdpPids(api: IphlpapiSocketTables): List<Long> {
+    private fun readUdpPids(
+        api: IphlpapiSocketTables,
+        addressFamily: Int,
+        rowBytes: Int,
+        pidOffset: Int,
+    ): List<Long> {
         val mem = fetchTableWithRetry { ptr, sizeRef ->
-            api.GetExtendedUdpTable(ptr, sizeRef, false, AF_INET, UDP_TABLE_OWNER_PID, 0)
+            api.GetExtendedUdpTable(ptr, sizeRef, false, addressFamily, UDP_TABLE_OWNER_PID, 0)
         } ?: return emptyList()
         if (mem.size() < 4L) return emptyList()
         val numEntries = mem.getInt(0).coerceIn(0, 8192)
         val pids = ArrayList<Long>(numEntries)
         for (i in 0 until numEntries) {
-            val offset = 4L + i.toLong() * UDP_ROW_BYTES
-            if (offset + UDP_ROW_BYTES > mem.size()) break
-            val pid = mem.getInt(offset + 8).toLong() and 0xFFFFFFFFL
+            val offset = 4L + i.toLong() * rowBytes
+            if (offset + rowBytes > mem.size()) break
+            val pid = mem.getInt(offset + pidOffset).toLong() and 0xFFFFFFFFL
             if (pid > 4L) pids.add(pid)
         }
         return pids

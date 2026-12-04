@@ -97,7 +97,7 @@ internal fun windowsUiResultMessage(command: String, result: RuntimeCommandResul
         "reconnect", "sync-runtime" -> "Туннель и конфигурация службы синхронизированы."
         "probe-routes" -> "Диагностика маршрутов завершена."
         "test" -> "Проверка соединения завершена."
-        "support-bundle" -> "Диагностический архив сохранён."
+        "support-bundle" -> supportBundleSavedMessage(result.output)
         "disable-system-proxy" -> "Системный прокси восстановлен."
         "enable-system-proxy" -> "Системный прокси включён."
         "enable-autostart" -> "Автозапуск включён."
@@ -121,6 +121,21 @@ internal fun windowsUiResultMessage(command: String, result: RuntimeCommandResul
 }
 
 private val WINDOWS_DRIVE_PATH_REGEX = Regex("[A-Za-z]:\\\\")
+
+private fun supportBundleSavedMessage(output: String): String {
+    val rawPath = output.lineSequence()
+        .firstOrNull { it.startsWith("Support bundle:", ignoreCase = true) }
+        ?.substringAfter(":")
+        ?.trim()
+        .orEmpty()
+    if (rawPath.isBlank()) return "Диагностический архив сохранён."
+    val file = java.io.File(rawPath)
+    val fileName = file.name.takeIf { it.endsWith(".zip", ignoreCase = true) }
+        ?: return "Диагностический архив сохранён."
+    val folderName = file.parentFile?.name?.takeIf { it.isNotBlank() }
+    val displayLocation = if (folderName != null) "$folderName\\$fileName" else fileName
+    return "Диагностический архив сохранён: $displayLocation"
+}
 
 private fun localizedFirstLineOrFallback(output: String, fallback: String): String {
     val firstLine = output.lineSequence().firstOrNull()?.trim().orEmpty()

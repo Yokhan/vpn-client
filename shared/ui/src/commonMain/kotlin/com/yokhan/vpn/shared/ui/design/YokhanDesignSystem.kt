@@ -6,10 +6,13 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import nb4a.shared_ui.generated.resources.Res
 import nb4a.shared_ui.generated.resources.golos_text
+import nb4a.shared_ui.generated.resources.jetbrains_mono_medium
 import nb4a.shared_ui.generated.resources.jetbrains_mono_regular
+import nb4a.shared_ui.generated.resources.jetbrains_mono_semibold
 import nb4a.shared_ui.generated.resources.unbounded
 import org.jetbrains.compose.resources.Font
 
@@ -42,12 +45,15 @@ data class YokhanTypography(
 fun yokhanTypography(): YokhanTypography {
     val displayFont = Font(Res.font.unbounded)
     val textFont = Font(Res.font.golos_text)
-    val monoFont = Font(Res.font.jetbrains_mono_regular)
-    return remember(displayFont, textFont, monoFont) {
+    val monoRegular = Font(Res.font.jetbrains_mono_regular, weight = FontWeight.Normal)
+    val monoMedium = Font(Res.font.jetbrains_mono_medium, weight = FontWeight.Medium)
+    val monoSemiBold = Font(Res.font.jetbrains_mono_semibold, weight = FontWeight.SemiBold)
+    val monoBold = Font(Res.font.jetbrains_mono_semibold, weight = FontWeight.Bold)
+    return remember(displayFont, textFont, monoRegular, monoMedium, monoSemiBold, monoBold) {
         YokhanTypography(
             display = FontFamily(displayFont),
             text = FontFamily(textFont),
-            mono = FontFamily(monoFont),
+            mono = FontFamily(monoRegular, monoMedium, monoSemiBold, monoBold),
         )
     }
 }
@@ -57,6 +63,7 @@ fun yokhanPalette(spaceActive: Boolean): YokhanPalette {
 }
 
 val YokhanAccent = Color(0xFFF26316)
+val YokhanLightAccent = Color(0xFFC64500)
 val YokhanGreen = Color(0xFF28B44F)
 val YokhanRed = Color(0xFFB54436)
 val YokhanSuccess = Color(0xFF23734F)
@@ -65,10 +72,10 @@ val YokhanLightPalette = YokhanPalette(
     background = Color(0xFFF5F6F6),
     primary = Color(0xFF292C2D),
     secondary = Color(0xFF5D6163),
-    tertiary = Color(0xFF7D8284),
+    tertiary = Color(0xFF595F62),
     border = Color(0xFFC6CAC7),
     divider = Color(0xFFE0E3E0),
-    accent = YokhanAccent,
+    accent = YokhanLightAccent,
     orbCenter = Color(0xFFFFFFFF),
     surface = Color(0xFFFFFFFF),
     surfaceRaised = Color(0xFFE9E9E5),

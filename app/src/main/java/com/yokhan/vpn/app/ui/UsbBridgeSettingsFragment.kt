@@ -46,7 +46,30 @@ class UsbBridgeSettingsFragment : ToolbarFragment() {
 
     override fun onResume() {
         super.onResume()
-        formState.value = buildForm(formState.value?.dirty == true)
+        val current = formState.value
+        if (current == null || !current.dirty) {
+            formState.value = buildForm(dirty = false)
+        } else {
+            formState.value = refreshDetectedInterface(current)
+        }
+    }
+
+    private fun refreshDetectedInterface(state: YokhanFormState): YokhanFormState {
+        val address = UsbBridgeBinding.detectUsbIpv4()
+        val refreshed = state.copy(
+            sections = state.sections.map { section ->
+                section.copy(
+                    fields = section.fields.map { field ->
+                        if (field is YokhanFormField.Action && field.id == FieldTetherSettings) {
+                            field.copy(value = address ?: getString(R.string.usb_bridge_not_detected))
+                        } else {
+                            field
+                        }
+                    },
+                )
+            },
+        )
+        return validateForm(refreshed)
     }
 
     private fun mountForm(root: View) {
@@ -61,7 +84,11 @@ class UsbBridgeSettingsFragment : ToolbarFragment() {
                     )
                     setContent {
                         formState.value?.let { state ->
-                            YokhanFormScreen(state = state, onEvent = ::handleEvent)
+                            YokhanFormScreen(
+                                state = state,
+                                onEvent = ::handleEvent,
+                                bottomInsetPaddingDp = 88,
+                            )
                         }
                     }
                 },

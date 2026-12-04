@@ -39,6 +39,7 @@ import androidx.compose.material3.TooltipBox
 import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -84,8 +85,6 @@ import com.yokhan.gates.shared.ui.route.YokhanCaption
 import com.yokhan.gates.shared.ui.route.YokhanMonoValue
 import com.yokhan.gates.shared.ui.route.YokhanRouteButton
 import com.yokhan.gates.shared.ui.route.YokhanRouteCard
-import com.yokhan.gates.shared.ui.route.YokhanRouteFrame
-import com.yokhan.gates.shared.ui.route.YokhanRouteLazyFrame
 import com.yokhan.gates.shared.ui.route.YokhanSectionLabel
 import com.yokhan.gates.shared.ui.route.YokhanToggleRow
 import com.yokhan.gates.shared.ui.route.yokhanOutlinedSurface
@@ -97,6 +96,78 @@ private object WindowsRoutingCopy {
     const val VIA_GATES = "Через GATES"
     const val DIRECT = "Напрямую"
     const val UNSET = "Не настроено"
+}
+
+internal data class WindowsNetworkSettingsValidation(
+    val socksPort: Int?,
+    val httpPort: Int?,
+    val tunMtu: Int?,
+    val errorMessage: String?,
+) {
+    val isValid: Boolean
+        get() = errorMessage == null && socksPort != null && httpPort != null && tunMtu != null
+}
+
+internal fun validateWindowsNetworkSettingsDraft(
+    socksPortText: String,
+    httpPortText: String,
+    tunMtuText: String,
+): WindowsNetworkSettingsValidation {
+    val socks = socksPortText.trim().toIntOrNull()
+    val http = httpPortText.trim().toIntOrNull()
+    val mtu = tunMtuText.trim().toIntOrNull()
+    val error = when {
+        socks == null || socks !in 1024..65535 ->
+            "Порт SOCKS5 должен быть в диапазоне 1024–65535."
+        http == null || http !in 1024..65535 ->
+            "Порт HTTP должен быть в диапазоне 1024–65535."
+        socks == http ->
+            "Порты SOCKS5 и HTTP не должны совпадать."
+        mtu == null || mtu !in 1280..9000 ->
+            "MTU должен быть в диапазоне 1280–9000."
+        else -> null
+    }
+    return WindowsNetworkSettingsValidation(
+        socksPort = socks,
+        httpPort = http,
+        tunMtu = mtu,
+        errorMessage = error,
+    )
+}
+
+internal fun windowsTileRemovalTargets(
+    exeName: String,
+    path: String,
+    targetValue: String,
+    status: WindowsAppRouteStatus,
+    state: AppRoutingState,
+): List<String> {
+    val normalizedPath = path.trim().lowercase()
+    val fileName = exeName.trim().ifBlank { File(path).name }.lowercase()
+    val matched = linkedSetOf<String>()
+    when (status) {
+        WindowsAppRouteStatus.DIRECT -> {
+            if (normalizedPath.isNotBlank() && state.directProcessPaths.any { it.equals(normalizedPath, ignoreCase = true) }) {
+                matched += targetValue
+            }
+            if (fileName.isNotBlank() && state.directProcessNames.any { it.equals(fileName, ignoreCase = true) }) {
+                matched += state.directProcessNames.first { it.equals(fileName, ignoreCase = true) }
+            }
+        }
+        WindowsAppRouteStatus.PROXY -> {
+            if (normalizedPath.isNotBlank() && state.proxyProcessPaths.any { it.equals(normalizedPath, ignoreCase = true) }) {
+                matched += targetValue
+            }
+            if (fileName.isNotBlank() && state.proxyProcessNames.any { it.equals(fileName, ignoreCase = true) }) {
+                matched += state.proxyProcessNames.first { it.equals(fileName, ignoreCase = true) }
+            }
+        }
+        WindowsAppRouteStatus.UNSET -> Unit
+    }
+    if (matched.isEmpty() && targetValue.isNotBlank()) {
+        matched += targetValue
+    }
+    return matched.toList()
 }
 
 @Composable
@@ -137,16 +208,43 @@ internal fun WindowsNetworkSettingsSection(
     colors: YokhanPalette,
     typography: com.yokhan.gates.shared.ui.design.YokhanTypography,
 ) {
-    var draftListenHost by remember(listenHost) { mutableStateOf(listenHost) }
-    var draftSocksPort by remember(socksPort) { mutableStateOf(socksPort.toString()) }
-    var draftHttpPort by remember(httpPort) { mutableStateOf(httpPort.toString()) }
-    var draftSystemProxy by remember(systemProxyEnabled) { mutableStateOf(systemProxyEnabled) }
-    var draftRestoreProxy by remember(restoreSystemProxyOnStop) { mutableStateOf(restoreSystemProxyOnStop) }
-    var draftTunStack by remember(tunStack) { mutableStateOf(tunStack) }
-    var draftTunMtu by remember(tunMtu) { mutableStateOf(tunMtu.toString()) }
-    var draftTunStrict by remember(tunStrictRoute) { mutableStateOf(tunStrictRoute) }
-    var draftPhysicalBind by remember(physicalBindEnabled) { mutableStateOf(physicalBindEnabled) }
-    var draftPhysicalIface by remember(physicalBindInterface) { mutableStateOf(physicalBindInterface) }
+    var draftDirty by remember { mutableStateOf(false) }
+    var draftListenHost by remember { mutableStateOf(listenHost) }
+    var draftSocksPort by remember { mutableStateOf(socksPort.toString()) }
+    var draftHttpPort by remember { mutableStateOf(httpPort.toString()) }
+    var draftSystemProxy by remember { mutableStateOf(systemProxyEnabled) }
+    var draftRestoreProxy by remember { mutableStateOf(restoreSystemProxyOnStop) }
+    var draftTunStack by remember { mutableStateOf(tunStack) }
+    var draftTunMtu by remember { mutableStateOf(tunMtu.toString()) }
+    var draftTunStrict by remember { mutableStateOf(tunStrictRoute) }
+    var draftPhysicalBind by remember { mutableStateOf(physicalBindEnabled) }
+    var draftPhysicalIface by remember { mutableStateOf(physicalBindInterface) }
+
+    LaunchedEffect(
+        listenHost,
+        socksPort,
+        httpPort,
+        systemProxyEnabled,
+        restoreSystemProxyOnStop,
+        tunStack,
+        tunMtu,
+        tunStrictRoute,
+        physicalBindEnabled,
+        physicalBindInterface,
+    ) {
+        if (!draftDirty) {
+            draftListenHost = listenHost
+            draftSocksPort = socksPort.toString()
+            draftHttpPort = httpPort.toString()
+            draftSystemProxy = systemProxyEnabled
+            draftRestoreProxy = restoreSystemProxyOnStop
+            draftTunStack = tunStack
+            draftTunMtu = tunMtu.toString()
+            draftTunStrict = tunStrictRoute
+            draftPhysicalBind = physicalBindEnabled
+            draftPhysicalIface = physicalBindInterface
+        }
+    }
 
     YokhanRouteCard("Режим ядра", colors, typography) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(YokhanSpacing.CompactGap)) {
@@ -211,7 +309,7 @@ internal fun WindowsNetworkSettingsSection(
                         YokhanRouteButton(
                             text = "Список приложений",
                             primary = false,
-                            enabled = !busy,
+                            enabled = true,
                             colors = colors,
                             typography = typography,
                             onClick = onOpenRouting,
@@ -243,7 +341,10 @@ internal fun WindowsNetworkSettingsSection(
             Spacer(Modifier.height(YokhanSpacing.CompactGap))
             ProductTextInput(
                 value = draftListenHost,
-                onValueChange = { draftListenHost = it },
+                onValueChange = {
+                    draftListenHost = it
+                    draftDirty = true
+                },
                 placeholder = "Listen host (127.0.0.1)",
                 colors = colors,
                 typography = typography,
@@ -256,7 +357,10 @@ internal fun WindowsNetworkSettingsSection(
             Row(horizontalArrangement = Arrangement.spacedBy(YokhanSpacing.CompactGap)) {
                 ProductTextInput(
                     value = draftSocksPort,
-                    onValueChange = { draftSocksPort = it.filter(Char::isDigit).take(5) },
+                    onValueChange = {
+                        draftSocksPort = it.filter(Char::isDigit).take(5)
+                        draftDirty = true
+                    },
                     placeholder = "SOCKS5 (2088)",
                     colors = colors,
                     typography = typography,
@@ -268,7 +372,10 @@ internal fun WindowsNetworkSettingsSection(
                 )
                 ProductTextInput(
                     value = draftHttpPort,
-                    onValueChange = { draftHttpPort = it.filter(Char::isDigit).take(5) },
+                    onValueChange = {
+                        draftHttpPort = it.filter(Char::isDigit).take(5)
+                        draftDirty = true
+                    },
                     placeholder = "HTTP (2089)",
                     colors = colors,
                     typography = typography,
@@ -286,7 +393,12 @@ internal fun WindowsNetworkSettingsSection(
                 checked = draftSystemProxy,
                 colors = colors,
                 typography = typography,
-                onCheckedChange = { if (!busy) draftSystemProxy = it },
+                onCheckedChange = {
+                    if (!busy) {
+                        draftSystemProxy = it
+                        draftDirty = true
+                    }
+                },
                 modifier = Modifier.testTag("settings.system_proxy"),
             )
             YokhanToggleRow(
@@ -295,7 +407,12 @@ internal fun WindowsNetworkSettingsSection(
                 checked = draftRestoreProxy,
                 colors = colors,
                 typography = typography,
-                onCheckedChange = { if (!busy) draftRestoreProxy = it },
+                onCheckedChange = {
+                    if (!busy) {
+                        draftRestoreProxy = it
+                        draftDirty = true
+                    }
+                },
                 modifier = Modifier.testTag("settings.restore_proxy"),
             )
 
@@ -311,7 +428,10 @@ internal fun WindowsNetworkSettingsSection(
                         colors = colors,
                         typography = typography,
                         tag = "settings.tun_stack.$stack",
-                        onClick = { draftTunStack = stack },
+                        onClick = {
+                            draftTunStack = stack
+                            draftDirty = true
+                        },
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -319,7 +439,10 @@ internal fun WindowsNetworkSettingsSection(
             Spacer(Modifier.height(YokhanSpacing.CompactGap))
             ProductTextInput(
                 value = draftTunMtu,
-                onValueChange = { draftTunMtu = it.filter(Char::isDigit).take(4) },
+                onValueChange = {
+                    draftTunMtu = it.filter(Char::isDigit).take(5)
+                    draftDirty = true
+                },
                 placeholder = "MTU (1280..9000, по умолч. 9000)",
                 colors = colors,
                 typography = typography,
@@ -335,7 +458,12 @@ internal fun WindowsNetworkSettingsSection(
                 checked = draftTunStrict,
                 colors = colors,
                 typography = typography,
-                onCheckedChange = { if (!busy) draftTunStrict = it },
+                onCheckedChange = {
+                    if (!busy) {
+                        draftTunStrict = it
+                        draftDirty = true
+                    }
+                },
                 modifier = Modifier.testTag("settings.tun_strict"),
             )
             YokhanToggleRow(
@@ -344,14 +472,22 @@ internal fun WindowsNetworkSettingsSection(
                 checked = draftPhysicalBind,
                 colors = colors,
                 typography = typography,
-                onCheckedChange = { if (!busy) draftPhysicalBind = it },
+                onCheckedChange = {
+                    if (!busy) {
+                        draftPhysicalBind = it
+                        draftDirty = true
+                    }
+                },
                 modifier = Modifier.testTag("settings.physical_bind"),
             )
             if (draftPhysicalBind) {
                 Spacer(Modifier.height(YokhanSpacing.CompactGap))
                 ProductTextInput(
                     value = draftPhysicalIface,
-                    onValueChange = { draftPhysicalIface = it },
+                    onValueChange = {
+                        draftPhysicalIface = it
+                        draftDirty = true
+                    },
                     placeholder = "Адаптер (пусто = авто, например Wi-Fi / Ethernet)",
                     colors = colors,
                     typography = typography,
@@ -362,25 +498,38 @@ internal fun WindowsNetworkSettingsSection(
                 )
             }
             Spacer(Modifier.height(YokhanSpacing.CardTitleGap))
-            val parsedSocks = draftSocksPort.toIntOrNull()
-            val parsedHttp = draftHttpPort.toIntOrNull()
-            val parsedMtu = draftTunMtu.toIntOrNull()
+            val validation = remember(draftSocksPort, draftHttpPort, draftTunMtu) {
+                validateWindowsNetworkSettingsDraft(draftSocksPort, draftHttpPort, draftTunMtu)
+            }
+            if (validation.errorMessage != null) {
+                Text(
+                    text = validation.errorMessage,
+                    color = colors.danger,
+                    fontFamily = typography.text,
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = YokhanSpacing.CompactGap)
+                        .testTag("settings.network.validation_error"),
+                )
+            }
             YokhanRouteButton(
                 text = "Применить сетевые параметры",
                 primary = true,
-                enabled = !busy && parsedSocks != null && parsedHttp != null && parsedMtu != null,
+                enabled = !busy && validation.isValid,
                 colors = colors,
                 typography = typography,
                 onClick = {
-                    if (parsedSocks != null && parsedHttp != null && parsedMtu != null) {
+                    if (validation.isValid && validation.socksPort != null && validation.httpPort != null && validation.tunMtu != null) {
+                        draftDirty = false
                         onSaveNetworkSettings(
                             draftListenHost,
-                            parsedSocks,
-                            parsedHttp,
+                            validation.socksPort,
+                            validation.httpPort,
                             draftSystemProxy,
                             draftRestoreProxy,
                             draftTunStack,
-                            parsedMtu,
+                            validation.tunMtu,
                             draftTunStrict,
                             draftPhysicalBind,
                             draftPhysicalIface,
@@ -399,7 +548,6 @@ internal fun WindowsSettingsScreen(
     spaceActive: Boolean,
     onDismiss: () -> Unit,
     onAccess: () -> Unit,
-    onApps: () -> Unit,
     onUpdate: () -> Unit,
     onBugReport: () -> Unit,
     onHistory: () -> Unit,
@@ -492,7 +640,7 @@ internal fun WindowsSettingsScreen(
                         YokhanRouteButton(
                             text = "Логи службы и Xray",
                             primary = false,
-                            enabled = !busy && onOpenLogs != null,
+                            enabled = onOpenLogs != null,
                             colors = colors,
                             typography = typography,
                             onClick = { onOpenLogs?.invoke() },
@@ -503,7 +651,7 @@ internal fun WindowsSettingsScreen(
                         YokhanRouteButton(
                             text = "История соединения",
                             primary = false,
-                            enabled = !busy,
+                            enabled = true,
                             colors = colors,
                             typography = typography,
                             onClick = onHistory,
@@ -556,7 +704,7 @@ internal fun WindowsSettingsScreen(
                 YokhanRouteButton(
                     text = "Сообщить об ошибке",
                     primary = false,
-                    enabled = !busy,
+                    enabled = true,
                     colors = colors,
                     typography = typography,
                     onClick = onBugReport,
@@ -566,7 +714,7 @@ internal fun WindowsSettingsScreen(
 
             YokhanRouteCard("Горячие клавиши", colors, typography) {
                 listOf(
-                    "Ctrl + 1..4" to "Переключение 4 разделов рабочего стола",
+                    "Ctrl + 1..6" to "Переключение разделов: Обзор, Приложения, Маршруты, Система, Диагностика, Логи",
                     "Ctrl + F" to "Быстрый фокус поиска приложений",
                     "Ctrl + R" to "Обновить статус, сеть или список программ",
                     "Ctrl + V" to "Вставить подписку на экране входа",
@@ -584,7 +732,7 @@ internal fun WindowsSettingsScreen(
             }
         }
 
-        YokhanRouteFrame(
+        WindowsDesktopRouteFrame(
             title = "Система и доступ",
             subtitle = "Учётная запись, режим Windows-службы, обновления и диагностика",
             systemLabel = "04",
@@ -615,7 +763,7 @@ internal fun WindowsSettingsScreen(
                     YokhanRouteButton(
                         text = "Сменить / подписка",
                         primary = false,
-                        enabled = !busy,
+                        enabled = true,
                         colors = colors,
                         typography = typography,
                         onClick = onAccess,
@@ -760,16 +908,36 @@ internal fun WindowsAppRoutingScreen(
     onDismissPendingDrop: (() -> Unit)? = null,
     onInAppCardDrag: ((label: String, target: String, pointInRoot: Offset?) -> Unit)? = null,
     onInAppCardDrop: ((target: String, pointInRoot: Offset) -> Unit)? = null,
+    onRemoveTargets: ((targets: List<String>, proxy: Boolean) -> Unit)? = null,
     bottomInsetPaddingDp: Int = 64,
     activeNetworkContent: (@Composable (YokhanPalette, com.yokhan.gates.shared.ui.design.YokhanTypography) -> Unit)? = null,
 ) {
     var searchText by remember { mutableStateOf("") }
     var manualTargetText by remember { mutableStateOf("") }
     var refreshingProcesses by remember { mutableStateOf(false) }
-    var sourceTab by remember(installedApps.isNotEmpty()) {
+    var userSelectedTab by remember { mutableStateOf(false) }
+    var sourceTab by remember {
         mutableStateOf(if (installedApps.isNotEmpty()) "installed" else "running")
     }
+    LaunchedEffect(installedApps.isNotEmpty()) {
+        if (!userSelectedTab && installedApps.isNotEmpty()) {
+            sourceTab = "installed"
+        }
+    }
     var categoryFilter by remember { mutableStateOf("all") }
+
+    fun removeMatchedRule(exeName: String, path: String, targetValue: String, status: WindowsAppRouteStatus) {
+        if (status == WindowsAppRouteStatus.UNSET) return
+        val targets = windowsTileRemovalTargets(exeName, path, targetValue, status, state)
+        val isProxy = status == WindowsAppRouteStatus.PROXY
+        if (onRemoveTargets != null) {
+            onRemoveTargets(targets, isProxy)
+        } else {
+            targets.forEach { target ->
+                if (isProxy) onRemoveProxy(target) else onRemoveDirect(target)
+            }
+        }
+    }
 
     val manualTarget = remember(manualTargetText) { parseWindowsAppRoutingTarget(manualTargetText) }
     val manualTargetError = manualTargetText.isNotBlank() && manualTarget == null
@@ -818,7 +986,7 @@ internal fun WindowsAppRoutingScreen(
     val directValues = remember(state) { state.directProcessPaths + state.directProcessNames }
 
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
-        val wideDesktop = maxWidth >= YokhanLayout.DesktopContentCompanionBreakpoint
+        val wideDesktop = maxWidth >= 820.dp
 
         @Composable
         fun DropAndRuleControls(
@@ -1028,7 +1196,7 @@ internal fun WindowsAppRoutingScreen(
             }
         }
 
-        YokhanRouteLazyFrame(
+        WindowsDesktopRouteLazyFrame(
             title = "Приложения и обход",
             subtitle = "Клик по плитке меняет маршрут · перетащите .exe или .lnk для добавления",
             systemLabel = "02",
@@ -1038,7 +1206,10 @@ internal fun WindowsAppRoutingScreen(
             bottomInsetPaddingDp = bottomInsetPaddingDp,
             modifier = Modifier.testTag("routing.screen"),
             fullWidthContent = wideDesktop,
-            companionContent = null,
+            companionContent = if (wideDesktop) { colors, typography ->
+                DropAndRuleControls(colors, typography)
+                activeNetworkContent?.invoke(colors, typography)
+            } else null,
         ) { colors, typography ->
             if (busy && !refreshingProcesses) {
                 item(key = "routing-pending-status") {
@@ -1052,129 +1223,94 @@ internal fun WindowsAppRoutingScreen(
             }
 
             if (wideDesktop) {
-                if (pendingDroppedPaths.isNotEmpty() && onAssignPendingDrop != null) {
-                    item(key = "routing-desktop-pending-drop") {
+                item(key = "routing-desktop-toolbar") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .yokhanOutlinedSurface(colors, radius = YokhanRadius.Panel)
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(YokhanSpacing.CompactGap),
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            YokhanCaption(
-                                text = "Добавить (${pendingDroppedPaths.size}): ${pendingDroppedPaths.take(3).joinToString(", ") { windowsAppDisplayName(it) }}",
+                            ProductTextInput(
+                                value = searchText,
+                                onValueChange = { searchText = it },
+                                placeholder = "Поиск по названию, процессу или пути…",
                                 colors = colors,
                                 typography = typography,
-                                modifier = Modifier.weight(1f),
+                                fieldTag = "routing.search",
+                                clearTag = "routing.search.clear",
+                                inputModifier = Modifier.then(
+                                    if (searchFocusRequester != null) Modifier.focusRequester(searchFocusRequester) else Modifier,
+                                ),
+                                modifier = Modifier.weight(1f).widthIn(min = 140.dp),
                             )
-                            YokhanRouteButton(
-                                text = WindowsRoutingCopy.VIA_GATES,
-                                primary = true,
-                                enabled = !busy,
-                                colors = colors,
-                                typography = typography,
-                                onClick = { onAssignPendingDrop(true) },
-                                modifier = Modifier.testTag("routing.pending_drop.proxy"),
-                            )
-                            YokhanRouteButton(
-                                text = WindowsRoutingCopy.DIRECT,
-                                primary = false,
-                                enabled = !busy,
-                                colors = colors,
-                                typography = typography,
-                                onClick = { onAssignPendingDrop(false) },
-                                modifier = Modifier.testTag("routing.pending_drop.direct"),
-                            )
-                            if (onDismissPendingDrop != null) {
-                                YokhanRouteButton(
-                                    text = "Отмена",
-                                    primary = false,
-                                    enabled = !busy,
-                                    colors = colors,
-                                    typography = typography,
-                                    onClick = onDismissPendingDrop,
-                                    modifier = Modifier.testTag("routing.pending_drop.cancel"),
-                                )
-                            }
-                        }
-                    }
-                }
-
-                item(key = "routing-desktop-toolbar") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        ProductTextInput(
-                            value = searchText,
-                            onValueChange = { searchText = it },
-                            placeholder = "Поиск…",
-                            colors = colors,
-                            typography = typography,
-                            fieldTag = "routing.search",
-                            clearTag = "routing.search.clear",
-                            inputModifier = Modifier.then(
-                                if (searchFocusRequester != null) Modifier.focusRequester(searchFocusRequester) else Modifier,
-                            ),
-                            modifier = Modifier.weight(1f).widthIn(min = 160.dp),
-                        )
-                        SettingsOptionPill(
-                            label = "Устан. (${installedApps.size})",
-                            selected = sourceTab == "installed",
-                            enabled = true,
-                            colors = colors,
-                            typography = typography,
-                            tag = "routing.source.installed",
-                            onClick = { sourceTab = "installed" },
-                        )
-                        SettingsOptionPill(
-                            label = "Запущ. (${runningApps.size})",
-                            selected = sourceTab == "running",
-                            enabled = true,
-                            colors = colors,
-                            typography = typography,
-                            tag = "routing.source.running",
-                            onClick = { sourceTab = "running" },
-                        )
-                        listOf(
-                            "all" to "Все",
-                            "selected" to "Выбр.",
-                            "ru" to "РФ",
-                            "network" to "Сеть",
-                        ).forEach { (key, label) ->
                             SettingsOptionPill(
-                                label = label,
-                                selected = categoryFilter == key,
+                                label = if (refreshingProcesses && busy) "…" else "↻",
+                                selected = false,
+                                enabled = !busy,
+                                colors = colors,
+                                typography = typography,
+                                tag = "routing.refresh",
+                                onClick = {
+                                    refreshingProcesses = true
+                                    onRefreshProcesses()
+                                },
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            SettingsOptionPill(
+                                label = "Устан. (${installedApps.size})",
+                                selected = sourceTab == "installed",
                                 enabled = true,
                                 colors = colors,
                                 typography = typography,
-                                tag = "routing.filter.$key",
-                                onClick = { categoryFilter = key },
+                                tag = "routing.source.installed",
+                                onClick = {
+                                    userSelectedTab = true
+                                    sourceTab = "installed"
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            SettingsOptionPill(
+                                label = "Запущ. (${runningApps.size})",
+                                selected = sourceTab == "running",
+                                enabled = true,
+                                colors = colors,
+                                typography = typography,
+                                tag = "routing.source.running",
+                                onClick = {
+                                    userSelectedTab = true
+                                    sourceTab = "running"
+                                },
+                                modifier = Modifier.weight(1f),
                             )
                         }
-                        SettingsOptionPill(
-                            label = "+ .exe",
-                            selected = false,
-                            enabled = !busy,
-                            colors = colors,
-                            typography = typography,
-                            tag = "routing.pick-exe.proxy",
-                            onClick = { onPickExe(true) },
-                        )
-                        SettingsOptionPill(
-                            label = if (refreshingProcesses && busy) "…" else "↻",
-                            selected = false,
-                            enabled = !busy,
-                            colors = colors,
-                            typography = typography,
-                            tag = "routing.refresh",
-                            onClick = {
-                                refreshingProcesses = true
-                                onRefreshProcesses()
-                            },
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            listOf(
+                                "all" to "Все",
+                                "selected" to "Выбр.",
+                                "ru" to "РФ",
+                                "network" to "Сеть",
+                            ).forEach { (key, label) ->
+                                SettingsOptionPill(
+                                    label = label,
+                                    selected = categoryFilter == key,
+                                    enabled = true,
+                                    colors = colors,
+                                    typography = typography,
+                                    tag = "routing.filter.$key",
+                                    onClick = { categoryFilter = key },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -1205,56 +1341,39 @@ internal fun WindowsAppRoutingScreen(
                             colors = colors,
                             typography = typography,
                         )
-                        Spacer(Modifier.weight(1f))
-                        SettingsOptionPill(
-                            label = "Весь трафик",
-                            selected = state.routeAll,
-                            enabled = !busy,
-                            colors = colors,
-                            typography = typography,
-                            tag = "routing.mode.all",
-                            onClick = onRouteAll,
-                        )
-                        SettingsOptionPill(
-                            label = "Только выбр.",
-                            selected = !state.routeAll,
-                            enabled = !busy,
-                            colors = colors,
-                            typography = typography,
-                            tag = "routing.mode.selected",
-                            onClick = onRouteSelected,
-                        )
-                        if (onRuBypassChange != null) {
-                            SettingsOptionPill(
-                                label = if (enableRuBypass) "РФ-обход: ВКЛ" else "РФ-обход: ВЫКЛ",
-                                selected = enableRuBypass,
-                                enabled = !busy,
-                                colors = colors,
-                                typography = typography,
-                                tag = "routing.ru_bypass_toggle",
-                                onClick = { onRuBypassChange(!enableRuBypass) },
-                            )
-                        }
                     }
                 }
 
-                val gridCols = ((maxWidth - 48.dp) / 100.dp).toInt().coerceIn(5, 8)
+                val leftPaneWidth = (minOf(maxWidth, YokhanLayout.DesktopTotalMaxWidth) - 48.dp) * 0.52f
+                val gridCols = (leftPaneWidth / 116.dp).toInt().coerceIn(3, 5)
                 val gridApps = if (sourceTab == "installed") {
                     matchingInstalledApps.map { app ->
-                        Triple(app.displayName, app.path, windowsProcessRoutingValue(app.name, app.path))
+                        DesktopGridAppItem(
+                            displayName = app.displayName,
+                            exeName = app.name,
+                            path = app.path,
+                            targetValue = windowsProcessRoutingValue(app.name, app.path),
+                            isRuCandidate = app.isRuCandidate,
+                        )
                     }
                 } else {
                     matchingRunningApps.map { app ->
-                        Triple(app.name, app.path, windowsProcessRoutingValue(app.name, app.path))
+                        DesktopGridAppItem(
+                            displayName = app.name,
+                            exeName = app.name,
+                            path = app.path,
+                            targetValue = windowsProcessRoutingValue(app.name, app.path),
+                            isRuCandidate = isRuCompatibilityCandidate(app.name, app.path),
+                        )
                     }
                 }
                 if (gridApps.isEmpty()) {
                     item(key = "routing-desktop-grid-empty") {
                         ProductStatus(
-                            text = if (sourceTab == "installed") {
-                                "Нажмите ↻ для сканирования «Пуск» и установленных программ"
-                            } else {
-                                "Нет приложений по текущему фильтру"
+                            text = when {
+                                searchText.isNotBlank() || categoryFilter != "all" -> "Совпадений не найдено"
+                                sourceTab == "installed" -> "Нажмите ↻ для сканирования «Пуск» и установленных программ"
+                                else -> "Нет запущенных приложений"
                             },
                             colors = colors,
                             typography = typography,
@@ -1264,30 +1383,44 @@ internal fun WindowsAppRoutingScreen(
                     val gridRows = gridApps.chunked(gridCols)
                     itemsIndexed(
                         items = gridRows,
-                        key = { idx, row -> "grid-$sourceTab-$idx-${row.first().second.lowercase()}" },
+                        key = { idx, row -> "grid-$sourceTab-$idx-${row.first().path.lowercase()}" },
                     ) { rowIndex, rowApps ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            rowApps.forEachIndexed { colIndex, (name, path, targetValue) ->
+                            rowApps.forEachIndexed { colIndex, item ->
                                 val itemIndex = rowIndex * gridCols + colIndex
-                                val status = windowsAppRouteStatus(name, path, state)
+                                val status = windowsAppRouteStatus(item.exeName, item.path, state)
                                 CompactDesktopAppTile(
-                                    name = windowsAppDisplayName(name),
-                                    path = path,
+                                    name = windowsAppDisplayName(item.displayName),
+                                    path = item.path,
                                     status = status,
+                                    ruCandidate = item.isRuCandidate,
                                     enabled = !busy,
                                     colors = colors,
                                     typography = typography,
                                     tag = "routing.tile.$itemIndex",
                                     onClick = {
                                         when (status) {
-                                            WindowsAppRouteStatus.UNSET -> onAddProxy(targetValue)
-                                            WindowsAppRouteStatus.PROXY -> onAddDirect(targetValue)
-                                            WindowsAppRouteStatus.DIRECT -> onRemoveDirect(targetValue)
+                                            WindowsAppRouteStatus.UNSET -> onAddProxy(item.targetValue)
+                                            WindowsAppRouteStatus.PROXY -> onAddDirect(item.targetValue)
+                                            WindowsAppRouteStatus.DIRECT -> removeMatchedRule(
+                                                item.exeName,
+                                                item.path,
+                                                item.targetValue,
+                                                WindowsAppRouteStatus.DIRECT,
+                                            )
                                         }
                                     },
+                                    onAddProxy = { onAddProxy(item.targetValue) },
+                                    onAddDirect = { onAddDirect(item.targetValue) },
+                                    onRemoveRule = if (status != WindowsAppRouteStatus.UNSET) {
+                                        { removeMatchedRule(item.exeName, item.path, item.targetValue, status) }
+                                    } else null,
+                                    dragTarget = item.targetValue,
+                                    onDragMove = onInAppCardDrag,
+                                    onDragDrop = onInAppCardDrop,
                                     modifier = Modifier.weight(1f),
                                 )
                             }
@@ -1297,44 +1430,15 @@ internal fun WindowsAppRoutingScreen(
                         }
                     }
                 }
-
-                item(key = "routing-desktop-drop-footer") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .onGloballyPositioned { onProxyDropBoundsChanged(it.boundsInRoot()) }
-                                .clip(RoundedCornerShape(YokhanRadius.Panel))
-                                .background(if (proxyDropHovered) colors.success.copy(alpha = 0.14f) else colors.surface.copy(alpha = 0.5f))
-                                .border(YokhanStroke.Thin, if (proxyDropHovered) colors.success else colors.border, RoundedCornerShape(YokhanRadius.Panel))
-                                .clickable(enabled = !busy) { onPickExe(true) }
-                                .padding(horizontal = 12.dp, vertical = 9.dp)
-                                .testTag("routing.drop.proxy"),
-                        ) {
-                            YokhanCaption("Перетащить .exe → Через GATES", colors, typography)
-                        }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .onGloballyPositioned { onDirectDropBoundsChanged(it.boundsInRoot()) }
-                                .clip(RoundedCornerShape(YokhanRadius.Panel))
-                                .background(if (directDropHovered) YokhanAccent.copy(alpha = 0.14f) else colors.surface.copy(alpha = 0.5f))
-                                .border(YokhanStroke.Thin, if (directDropHovered) YokhanAccent else colors.border, RoundedCornerShape(YokhanRadius.Panel))
-                                .clickable(enabled = !busy) { onPickExe(false) }
-                                .padding(horizontal = 12.dp, vertical = 9.dp)
-                                .testTag("routing.drop.direct"),
-                        ) {
-                            YokhanCaption("Перетащить .exe → Напрямую", colors, typography)
-                        }
-                    }
-                }
             } else {
                 item(key = "routing-inline-controls") {
                     DropAndRuleControls(colors, typography)
+                }
+
+                if (activeNetworkContent != null) {
+                    item(key = "routing-active-network") {
+                        activeNetworkContent(colors, typography)
+                    }
                 }
 
                 item(key = "routing-add-tile") {
@@ -1370,7 +1474,10 @@ internal fun WindowsAppRoutingScreen(
                                 colors = colors,
                                 typography = typography,
                                 tag = "routing.source.installed",
-                                onClick = { sourceTab = "installed" },
+                                onClick = {
+                                    userSelectedTab = true
+                                    sourceTab = "installed"
+                                },
                                 modifier = Modifier.weight(1f),
                             )
                             SettingsOptionPill(
@@ -1380,7 +1487,10 @@ internal fun WindowsAppRoutingScreen(
                                 colors = colors,
                                 typography = typography,
                                 tag = "routing.source.running",
-                                onClick = { sourceTab = "running" },
+                                onClick = {
+                                    userSelectedTab = true
+                                    sourceTab = "running"
+                                },
                                 modifier = Modifier.weight(1f),
                             )
                         }
@@ -1453,11 +1563,9 @@ internal fun WindowsAppRoutingScreen(
                                             ruCandidate = app.isRuCandidate,
                                             onAddProxy = { onAddProxy(targetValue) },
                                             onAddDirect = { onAddDirect(targetValue) },
-                                            onRemoveRule = when (appStatus) {
-                                                WindowsAppRouteStatus.PROXY -> { { onRemoveProxy(targetValue) } }
-                                                WindowsAppRouteStatus.DIRECT -> { { onRemoveDirect(targetValue) } }
-                                                WindowsAppRouteStatus.UNSET -> null
-                                            },
+                                            onRemoveRule = if (appStatus != WindowsAppRouteStatus.UNSET) {
+                                                { removeMatchedRule(app.name, app.path, targetValue, appStatus) }
+                                            } else null,
                                             dragTarget = targetValue,
                                             onDragMove = onInAppCardDrag,
                                             onDragDrop = onInAppCardDrop,
@@ -1505,11 +1613,9 @@ internal fun WindowsAppRoutingScreen(
                                             ruCandidate = isRuCompatibilityCandidate(app.name, app.path),
                                             onAddProxy = { onAddProxy(targetValue) },
                                             onAddDirect = { onAddDirect(targetValue) },
-                                            onRemoveRule = when (appStatus) {
-                                                WindowsAppRouteStatus.PROXY -> { { onRemoveProxy(targetValue) } }
-                                                WindowsAppRouteStatus.DIRECT -> { { onRemoveDirect(targetValue) } }
-                                                WindowsAppRouteStatus.UNSET -> null
-                                            },
+                                            onRemoveRule = if (appStatus != WindowsAppRouteStatus.UNSET) {
+                                                { removeMatchedRule(app.name, app.path, targetValue, appStatus) }
+                                            } else null,
                                             dragTarget = targetValue,
                                             onDragMove = onInAppCardDrag,
                                             onDragDrop = onInAppCardDrop,
@@ -1588,7 +1694,7 @@ internal fun WindowsBugReportScreen(
     statusMessage: String = "",
     bottomInsetPaddingDp: Int = 64,
 ) {
-    YokhanRouteFrame(
+    WindowsDesktopRouteFrame(
         title = "Отчёт об ошибке",
         systemLabel = "GATES",
         spaceActive = spaceActive,
@@ -1827,9 +1933,22 @@ private fun AppCardFrame(
 ) {
     var contextMenuExpanded by remember { mutableStateOf(false) }
     var cardCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var isDragging by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
     val currentDragMove by rememberUpdatedState(onDragMove)
     val currentDragDrop by rememberUpdatedState(onDragDrop)
+    val hasAbsolutePath = remember(path) {
+        parseWindowsAppRoutingTarget(path)?.processPath?.isNotBlank() == true
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (isDragging && dragTarget != null) {
+                isDragging = false
+                currentDragMove?.invoke(name, dragTarget, null)
+            }
+        }
+    }
 
     Box(
         modifier = modifier
@@ -1850,6 +1969,7 @@ private fun AppCardFrame(
                         var lastRootPoint = Offset.Zero
                         detectDragGestures(
                             onDragStart = { startOffset ->
+                                isDragging = true
                                 val root = cardCoords?.localToRoot(startOffset) ?: Offset.Zero
                                 lastRootPoint = root
                                 currentDragMove?.invoke(name, dragTarget, root)
@@ -1860,10 +1980,12 @@ private fun AppCardFrame(
                                 currentDragMove?.invoke(name, dragTarget, root)
                             },
                             onDragEnd = {
+                                isDragging = false
                                 currentDragMove?.invoke(name, dragTarget, null)
                                 currentDragDrop?.invoke(dragTarget, lastRootPoint)
                             },
                             onDragCancel = {
+                                isDragging = false
                                 currentDragMove?.invoke(name, dragTarget, null)
                             },
                         )
@@ -1960,7 +2082,7 @@ private fun AppCardFrame(
                     },
                 )
             }
-            if (path.isNotBlank() && File(path).exists()) {
+            if (hasAbsolutePath) {
                 DropdownMenuItem(
                     text = { Text("Открыть расположение файла") },
                     onClick = {
@@ -2024,47 +2146,233 @@ private fun CompactLegendChip(
     }
 }
 
+private data class DesktopGridAppItem(
+    val displayName: String,
+    val exeName: String,
+    val path: String,
+    val targetValue: String,
+    val isRuCandidate: Boolean,
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CompactDesktopAppTile(
     name: String,
     path: String,
     status: WindowsAppRouteStatus,
+    ruCandidate: Boolean,
     enabled: Boolean,
     colors: YokhanPalette,
     typography: com.yokhan.gates.shared.ui.design.YokhanTypography,
     tag: String,
     onClick: () -> Unit,
+    onAddProxy: (() -> Unit)? = null,
+    onAddDirect: (() -> Unit)? = null,
+    onRemoveRule: (() -> Unit)? = null,
+    dragTarget: String? = null,
+    onDragMove: ((label: String, target: String, pointInRoot: Offset?) -> Unit)? = null,
+    onDragDrop: ((target: String, pointInRoot: Offset) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    var contextMenuExpanded by remember { mutableStateOf(false) }
+    var tileCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var isDragging by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+    val currentDragMove by rememberUpdatedState(onDragMove)
+    val currentDragDrop by rememberUpdatedState(onDragDrop)
+    val hasAbsolutePath = remember(path) {
+        parseWindowsAppRoutingTarget(path)?.processPath?.isNotBlank() == true
+    }
+    val shortSubtitle = remember(path) {
+        if (path.isBlank()) "" else File(path).parentFile?.name.orEmpty().ifBlank { path }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (isDragging && dragTarget != null) {
+                isDragging = false
+                currentDragMove?.invoke(name, dragTarget, null)
+            }
+        }
+    }
+
     val (bgColor, borderColor, borderWidth) = when (status) {
         WindowsAppRouteStatus.PROXY -> Triple(colors.success.copy(alpha = 0.16f), colors.success, 1.5.dp)
         WindowsAppRouteStatus.DIRECT -> Triple(YokhanAccent.copy(alpha = 0.16f), YokhanAccent, 1.5.dp)
         WindowsAppRouteStatus.UNSET -> Triple(colors.surface, colors.border, YokhanStroke.Thin)
     }
-    Column(
-        modifier = modifier
-            .height(78.dp)
-            .clip(RoundedCornerShape(YokhanRadius.Panel))
-            .background(bgColor)
-            .border(borderWidth, borderColor, RoundedCornerShape(YokhanRadius.Panel))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 8.dp)
-            .testTag(tag),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
-    ) {
-        AppIcon(path = path, modifier = Modifier.size(30.dp))
-        Text(
-            text = name,
-            color = colors.primary,
-            fontFamily = typography.text,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth(),
-        )
+
+    Box(modifier = modifier) {
+        TooltipBox(
+            positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+            tooltip = {
+                PlainTooltip {
+                    Text(path.ifBlank { name })
+                }
+            },
+            state = rememberTooltipState(),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 96.dp)
+                    .onGloballyPositioned { tileCoords = it }
+                    .clip(RoundedCornerShape(YokhanRadius.Panel))
+                    .background(bgColor)
+                    .border(borderWidth, borderColor, RoundedCornerShape(YokhanRadius.Panel))
+                    .pointerInput(name, path) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
+                                    contextMenuExpanded = true
+                                }
+                            }
+                        }
+                    }
+                    .let { base ->
+                        if (dragTarget != null && currentDragMove != null && currentDragDrop != null) {
+                            base.pointerInput(dragTarget) {
+                                var lastRootPoint = Offset.Zero
+                                detectDragGestures(
+                                    onDragStart = { startOffset ->
+                                        isDragging = true
+                                        val root = tileCoords?.localToRoot(startOffset) ?: Offset.Zero
+                                        lastRootPoint = root
+                                        currentDragMove?.invoke(name, dragTarget, root)
+                                    },
+                                    onDrag = { change, _ ->
+                                        val root = tileCoords?.localToRoot(change.position) ?: lastRootPoint
+                                        lastRootPoint = root
+                                        currentDragMove?.invoke(name, dragTarget, root)
+                                    },
+                                    onDragEnd = {
+                                        isDragging = false
+                                        currentDragMove?.invoke(name, dragTarget, null)
+                                        currentDragDrop?.invoke(dragTarget, lastRootPoint)
+                                    },
+                                    onDragCancel = {
+                                        isDragging = false
+                                        currentDragMove?.invoke(name, dragTarget, null)
+                                    },
+                                )
+                            }
+                        } else {
+                            base
+                        }
+                    }
+                    .clickable(enabled = enabled, onClick = onClick)
+                    .padding(horizontal = 6.dp, vertical = 8.dp)
+                    .testTag(tag),
+            ) {
+                if (ruCandidate) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .clip(RoundedCornerShape(YokhanRadius.Pill))
+                            .background(colors.surfaceRaised)
+                            .border(
+                                YokhanStroke.Thin,
+                                colors.secondary.copy(alpha = 0.45f),
+                                RoundedCornerShape(YokhanRadius.Pill),
+                            )
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = "РФ",
+                            color = colors.secondary,
+                            fontFamily = typography.mono,
+                            fontSize = 8.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                Column(
+                    modifier = Modifier.fillMaxWidth().align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+                ) {
+                    AppIcon(path = path, modifier = Modifier.size(30.dp))
+                    Text(
+                        text = name,
+                        color = colors.primary,
+                        fontFamily = typography.text,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (shortSubtitle.isNotBlank()) {
+                        Text(
+                            text = shortSubtitle,
+                            color = colors.secondary,
+                            fontFamily = typography.mono,
+                            fontSize = 9.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+        }
+
+        DropdownMenu(
+            expanded = contextMenuExpanded,
+            onDismissRequest = { contextMenuExpanded = false },
+        ) {
+            if (onAddProxy != null) {
+                DropdownMenuItem(
+                    text = { Text("Направить через GATES") },
+                    onClick = {
+                        contextMenuExpanded = false
+                        onAddProxy()
+                    },
+                )
+            }
+            if (onAddDirect != null) {
+                DropdownMenuItem(
+                    text = { Text("Направить напрямую") },
+                    onClick = {
+                        contextMenuExpanded = false
+                        onAddDirect()
+                    },
+                )
+            }
+            if (onRemoveRule != null) {
+                DropdownMenuItem(
+                    text = { Text("Убрать правило") },
+                    onClick = {
+                        contextMenuExpanded = false
+                        onRemoveRule()
+                    },
+                )
+            }
+            if (hasAbsolutePath) {
+                DropdownMenuItem(
+                    text = { Text("Открыть расположение файла") },
+                    onClick = {
+                        contextMenuExpanded = false
+                        runCatching {
+                            ProcessBuilder("explorer.exe", "/select,$path").start()
+                        }
+                    },
+                )
+            }
+            if (path.isNotBlank()) {
+                DropdownMenuItem(
+                    text = { Text("Копировать путь") },
+                    onClick = {
+                        contextMenuExpanded = false
+                        clipboard.setText(AnnotatedString(path))
+                    },
+                )
+            }
+        }
     }
 }
 

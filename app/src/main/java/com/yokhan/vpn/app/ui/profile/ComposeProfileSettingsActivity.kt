@@ -1,15 +1,14 @@
-﻿package com.yokhan.gates.app.ui.profile
+package com.yokhan.gates.app.ui.profile
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import com.yokhan.gates.shared.ui.form.YokhanFormEvent
 import com.yokhan.gates.shared.ui.form.YokhanFormField
 import com.yokhan.gates.shared.ui.form.YokhanFormOption
 import com.yokhan.gates.shared.ui.form.YokhanFormScreen
 import com.yokhan.gates.shared.ui.form.YokhanFormState
+import com.yokhan.gates.shared.ui.form.hasBlockingValidationErrors
 import com.yokhan.gates.shared.ui.form.withFieldEvent
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.fmt.AbstractBean
@@ -17,13 +16,28 @@ import io.nekohasekai.sagernet.ktx.runOnDefaultDispatcher
 
 abstract class ComposeProfileSettingsActivity<T : AbstractBean> : ProfileSettingsActivity<T>() {
 
+    private val formStateHolder = mutableStateOf<YokhanFormState?>(null)
+
     final override fun useComposeProfileForm(): Boolean = true
+
+    final override fun showsToolbarApplyAction(): Boolean = false
+
+    final override fun onApplyRequested() {
+        val current = formStateHolder.value ?: buildFormState()
+        val validated = validateFormState(current)
+        formStateHolder.value = validated
+        if (validated.hasBlockingValidationErrors()) {
+            return
+        }
+        saveForm(validated)
+    }
 
     @Composable
     final override fun ComposeProfileContent() {
-        var formState by remember {
-            mutableStateOf(validateFormState(buildFormState()))
+        val initialState = remember {
+            validateFormState(buildFormState()).also { formStateHolder.value = it }
         }
+        val formState = formStateHolder.value ?: initialState
         YokhanFormScreen(
             state = formState,
             onEvent = { event ->
@@ -34,8 +48,9 @@ abstract class ComposeProfileSettingsActivity<T : AbstractBean> : ProfileSetting
                     -> cancelForm()
 
                     else -> {
-                        formState = validateFormState(formState.withFieldEvent(event))
-                        writeFormStateToCache(formState)
+                        val updated = validateFormState(formState.withFieldEvent(event))
+                        formStateHolder.value = updated
+                        writeFormStateToCache(updated)
                     }
                 }
             },

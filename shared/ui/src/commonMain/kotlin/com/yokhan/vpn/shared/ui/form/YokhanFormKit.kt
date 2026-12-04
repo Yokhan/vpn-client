@@ -10,42 +10,53 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.yokhan.gates.shared.ui.design.YokhanAccent
-import com.yokhan.gates.shared.ui.design.YokhanGreen
+import com.yokhan.gates.shared.ui.design.YokhanLayout
 import com.yokhan.gates.shared.ui.design.YokhanMotion
 import com.yokhan.gates.shared.ui.design.YokhanPalette
 import com.yokhan.gates.shared.ui.design.YokhanRadius
-import com.yokhan.gates.shared.ui.design.YokhanRed
 import com.yokhan.gates.shared.ui.design.YokhanSpacing
 import com.yokhan.gates.shared.ui.design.YokhanStroke
 import com.yokhan.gates.shared.ui.design.YokhanTypography
@@ -59,39 +70,71 @@ fun YokhanFormScreen(
     modifier: Modifier = Modifier,
     colors: YokhanPalette = yokhanPalette(spaceActive = true),
     typography: YokhanTypography = yokhanTypography(),
+    bottomInsetPaddingDp: Int = 0,
+    errorMessage: String? = null,
+    labels: YokhanFormLabels = YokhanFormLabels.Russian,
 ) {
-    Column(
+    val bottomSafePadding = WindowInsets.safeDrawing.asPaddingValues().calculateBottomPadding()
+    val bottomContentPadding = YokhanSpacing.CardPadding + bottomInsetPaddingDp.dp + bottomSafePadding
+
+    Box(
         modifier = modifier
             .fillMaxSize()
             .background(colors.background)
-            .verticalScroll(rememberScrollState())
-            .padding(
-                horizontal = YokhanSpacing.CardPadding,
-                vertical = YokhanSpacing.Icon,
-            ),
-        verticalArrangement = Arrangement.spacedBy(YokhanSpacing.ControlHorizontal),
+            .windowInsetsPadding(
+                WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+            )
+            .imePadding(),
     ) {
-        YokhanFormHeader(state, colors, typography)
-        if (state.loading) {
-            YokhanFormLoadingCard(colors, typography)
-        } else {
-            state.sections.filter { section -> section.fields.any { it.visible } }.forEach { section ->
-                YokhanFormSectionCard(
-                    section = section,
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState()),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = YokhanLayout.ReadableMaxWidth)
+                    .padding(
+                        start = YokhanSpacing.CardPadding,
+                        top = YokhanSpacing.Icon,
+                        end = YokhanSpacing.CardPadding,
+                        bottom = bottomContentPadding,
+                    ),
+                verticalArrangement = Arrangement.spacedBy(YokhanSpacing.ControlHorizontal),
+            ) {
+                YokhanFormHeader(state, colors, typography)
+                errorMessage?.trim()?.takeIf { it.isNotEmpty() }?.let { message ->
+                    YokhanFormErrorBanner(
+                        message = message,
+                        colors = colors,
+                        typography = typography,
+                    )
+                }
+                if (state.loading) {
+                    YokhanFormLoadingCard(colors, typography, labels)
+                } else {
+                    state.sections.filter { section -> section.fields.any { it.visible } }.forEach { section ->
+                        YokhanFormSectionCard(
+                            section = section,
+                            colors = colors,
+                            typography = typography,
+                            readOnly = state.readOnly || state.saving,
+                            onEvent = onEvent,
+                            labels = labels,
+                        )
+                    }
+                }
+                YokhanFormActionBar(
+                    state = state,
                     colors = colors,
                     typography = typography,
-                    readOnly = state.readOnly || state.saving,
                     onEvent = onEvent,
+                    labels = labels,
                 )
             }
         }
-        YokhanFormActionBar(
-            state = state,
-            colors = colors,
-            typography = typography,
-            onEvent = onEvent,
-        )
-        Spacer(Modifier.height(YokhanSpacing.CardPadding))
     }
 }
 
@@ -103,6 +146,7 @@ fun YokhanFormSectionCard(
     readOnly: Boolean,
     onEvent: (YokhanFormEvent) -> Unit,
     modifier: Modifier = Modifier,
+    labels: YokhanFormLabels = YokhanFormLabels.Russian,
 ) {
     Column(
         modifier = modifier
@@ -160,6 +204,7 @@ fun YokhanFormSectionCard(
                     colors = colors,
                     typography = typography,
                     onEvent = onEvent,
+                    labels = labels,
                 )
 
                 is YokhanFormField.Number -> YokhanFormTextFieldRow(
@@ -208,6 +253,7 @@ fun YokhanFormSectionCard(
                     colors = colors,
                     typography = typography,
                     onEvent = onEvent,
+                    labels = labels,
                 )
 
                 is YokhanFormField.Info -> YokhanFormInfoRow(
@@ -260,9 +306,39 @@ private fun YokhanFormHeader(
 }
 
 @Composable
+private fun YokhanFormErrorBanner(
+    message: String,
+    colors: YokhanPalette,
+    typography: YokhanTypography,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(YokhanRadius.Panel))
+            .background(colors.danger.copy(alpha = 0.12f))
+            .border(YokhanStroke.Thin, colors.danger.copy(alpha = 0.65f), RoundedCornerShape(YokhanRadius.Panel))
+            .testTag("form.error.banner")
+            .padding(
+                horizontal = YokhanSpacing.ControlHorizontal,
+                vertical = YokhanSpacing.ControlVertical,
+            ),
+    ) {
+        Text(
+            text = message,
+            color = colors.danger,
+            fontFamily = typography.mono,
+            fontSize = 12.sp,
+            lineHeight = 16.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+@Composable
 private fun YokhanFormLoadingCard(
     colors: YokhanPalette,
     typography: YokhanTypography,
+    labels: YokhanFormLabels = YokhanFormLabels.Russian,
 ) {
     Box(
         modifier = Modifier
@@ -272,7 +348,7 @@ private fun YokhanFormLoadingCard(
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = "LOADING...",
+            text = labels.loading,
             color = colors.secondary,
             fontFamily = typography.mono,
             fontSize = 12.sp,
@@ -298,59 +374,98 @@ private fun YokhanFormTextFieldRow(
     typography: YokhanTypography,
     onEvent: (YokhanFormEvent) -> Unit,
     password: Boolean = false,
+    labels: YokhanFormLabels = YokhanFormLabels.Russian,
 ) {
     val canEdit = enabled && !readOnly
+    var passwordVisible by rememberSaveable(id) { mutableStateOf(false) }
+    val keyboardOptions = when {
+        password -> KeyboardOptions(keyboardType = KeyboardType.Password)
+        mode == YokhanFormTextMode.Number || mode == YokhanFormTextMode.Port ->
+            KeyboardOptions(keyboardType = KeyboardType.Number)
+        else -> KeyboardOptions.Default
+    }
     Column(
         modifier = Modifier.alpha(if (enabled) 1f else 0.48f),
         verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         YokhanFormFieldLabel(label, required, colors, typography)
         YokhanFieldFrame(colors = colors, enabled = canEdit) {
-            BasicTextField(
-                value = value,
-                onValueChange = { onEvent(YokhanFormEvent.TextChanged(id, it)) },
-                enabled = canEdit,
-                singleLine = mode != YokhanFormTextMode.Multiline,
-                cursorBrush = SolidColor(colors.accent),
-                visualTransformation = if (password) {
-                    PasswordVisualTransformation()
-                } else {
-                    VisualTransformation.None
-                },
-                textStyle = TextStyle(
-                    color = colors.primary,
-                    fontFamily = typography.mono,
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp,
-                    fontWeight = FontWeight.SemiBold,
-                ),
-                modifier = Modifier.fillMaxWidth().testTag("form.input.$id"),
-                decorationBox = { input ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BasicTextField(
+                    value = value,
+                    onValueChange = { onEvent(YokhanFormEvent.TextChanged(id, it)) },
+                    enabled = canEdit,
+                    singleLine = mode != YokhanFormTextMode.Multiline,
+                    keyboardOptions = keyboardOptions,
+                    cursorBrush = SolidColor(colors.accent),
+                    visualTransformation = if (password && !passwordVisible) {
+                        PasswordVisualTransformation()
+                    } else {
+                        VisualTransformation.None
+                    },
+                    textStyle = TextStyle(
+                        color = colors.primary,
+                        fontFamily = typography.mono,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    modifier = Modifier.weight(1f).testTag("form.input.$id"),
+                    decorationBox = { input ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = if (mode == YokhanFormTextMode.Multiline) 86.dp else YokhanSpacing.ControlMinHeight)
+                                .padding(
+                                    horizontal = YokhanSpacing.ControlHorizontal,
+                                    vertical = YokhanSpacing.ControlVertical,
+                                ),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (value.isBlank() && placeholder != null) {
+                                Text(
+                                    text = placeholder,
+                                    color = colors.tertiary,
+                                    fontFamily = typography.mono,
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            input()
+                        }
+                    },
+                )
+                if (password) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = if (mode == YokhanFormTextMode.Multiline) 86.dp else 42.dp)
-                            .padding(
-                                horizontal = YokhanSpacing.ControlHorizontal,
-                                vertical = YokhanSpacing.ControlVertical,
-                            ),
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        if (value.isBlank() && placeholder != null) {
-                            Text(
-                                text = placeholder,
-                                color = colors.tertiary,
-                                fontFamily = typography.mono,
-                                fontSize = 12.sp,
-                                lineHeight = 16.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                            .heightIn(min = YokhanSpacing.ControlMinHeight)
+                            .clip(RoundedCornerShape(YokhanRadius.Small))
+                            .clickable(
+                                enabled = enabled,
+                                role = Role.Button,
+                                onClick = { passwordVisible = !passwordVisible },
                             )
-                        }
-                        input()
+                            .testTag("form.password.toggle.$id")
+                            .padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (passwordVisible) labels.hidePassword else labels.showPassword,
+                            color = colors.accent,
+                            fontFamily = typography.mono,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
-                },
-            )
+                }
+            }
         }
         YokhanFormSupportText(helper, validation, colors, typography)
     }
@@ -368,8 +483,9 @@ private fun YokhanFormSwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = YokhanSpacing.ControlMinHeight)
             .alpha(if (field.enabled) 1f else 0.48f)
-            .clickable(enabled = canChange) {
+            .clickable(enabled = canChange, role = Role.Switch) {
                 onEvent(YokhanFormEvent.SwitchChanged(field.id, !field.checked))
             }
             .padding(vertical = 3.dp),
@@ -398,6 +514,7 @@ private fun YokhanFormSelectRow(
     colors: YokhanPalette,
     typography: YokhanTypography,
     onEvent: (YokhanFormEvent) -> Unit,
+    labels: YokhanFormLabels = YokhanFormLabels.Russian,
 ) {
     val canChange = field.enabled && !readOnly
     Column(
@@ -406,59 +523,82 @@ private fun YokhanFormSelectRow(
     ) {
         YokhanFormFieldLabel(field.label, field.required, colors, typography)
         field.helper?.let { YokhanFormCaption(it, colors, typography) }
-        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-            field.options.forEach { option ->
-                val selected = option.id == field.selectedOptionId
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(YokhanRadius.Panel))
-                        .background(if (selected) colors.accent.copy(alpha = 0.14f) else Color.Transparent)
-                        .border(
-                            YokhanStroke.Thin,
-                            if (selected) colors.accent.copy(alpha = 0.72f) else colors.border,
-                            RoundedCornerShape(YokhanRadius.Panel),
-                        )
-                        .clickable(enabled = canChange) {
-                            onEvent(YokhanFormEvent.OptionSelected(field.id, option.id))
-                        }
-                        .padding(
-                            horizontal = YokhanSpacing.InlineGap,
-                            vertical = YokhanSpacing.ScreenTop,
-                        ),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
+        if (field.options.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(YokhanRadius.Panel))
+                    .border(YokhanStroke.Thin, colors.divider, RoundedCornerShape(YokhanRadius.Panel))
+                    .testTag("form.select.empty.${field.id}")
+                    .padding(
+                        horizontal = YokhanSpacing.InlineGap,
+                        vertical = YokhanSpacing.ScreenTop,
+                    ),
+            ) {
+                Text(
+                    text = labels.emptyOptions,
+                    color = colors.tertiary,
+                    fontFamily = typography.mono,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                )
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                field.options.forEach { option ->
+                    val selected = option.id == field.selectedOptionId
+                    Row(
                         modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(if (selected) colors.accent else colors.tertiary.copy(alpha = 0.28f)),
-                    )
-                    Column(
-                        modifier = Modifier
-                            .padding(start = 10.dp)
-                            .weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                            .fillMaxWidth()
+                            .heightIn(min = YokhanSpacing.ControlMinHeight)
+                            .clip(RoundedCornerShape(YokhanRadius.Panel))
+                            .background(if (selected) colors.accent.copy(alpha = 0.14f) else Color.Transparent)
+                            .border(
+                                YokhanStroke.Thin,
+                                if (selected) colors.accent.copy(alpha = 0.72f) else colors.border,
+                                RoundedCornerShape(YokhanRadius.Panel),
+                            )
+                            .clickable(enabled = canChange, role = Role.RadioButton) {
+                                onEvent(YokhanFormEvent.OptionSelected(field.id, option.id))
+                            }
+                            .padding(
+                                horizontal = YokhanSpacing.InlineGap,
+                                vertical = YokhanSpacing.ScreenTop,
+                            ),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = option.label,
-                            color = colors.primary,
-                            fontFamily = typography.mono,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(if (selected) colors.accent else colors.tertiary.copy(alpha = 0.28f)),
                         )
-                        option.description?.let {
+                        Column(
+                            modifier = Modifier
+                                .padding(start = 10.dp)
+                                .weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
                             Text(
-                                text = it,
-                                color = colors.secondary,
+                                text = option.label,
+                                color = colors.primary,
                                 fontFamily = typography.mono,
-                                fontSize = 11.sp,
-                                lineHeight = 14.sp,
-                                maxLines = 2,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            option.description?.let {
+                                Text(
+                                    text = it,
+                                    color = colors.secondary,
+                                    fontFamily = typography.mono,
+                                    fontSize = 11.sp,
+                                    lineHeight = 14.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
@@ -503,11 +643,12 @@ private fun YokhanFormActionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = YokhanSpacing.ControlMinHeight)
             .alpha(if (field.enabled) 1f else 0.48f)
             .clip(RoundedCornerShape(YokhanRadius.Panel))
             .background(colors.primary.copy(alpha = 0.028f))
             .border(YokhanStroke.Thin, colors.border, RoundedCornerShape(YokhanRadius.Panel))
-            .clickable(enabled = canOpen) {
+            .clickable(enabled = canOpen, role = Role.Button) {
                 onEvent(YokhanFormEvent.ActionInvoked(field.id))
             }
             .padding(
@@ -555,6 +696,7 @@ private fun YokhanFormActionBar(
     colors: YokhanPalette,
     typography: YokhanTypography,
     onEvent: (YokhanFormEvent) -> Unit,
+    labels: YokhanFormLabels = YokhanFormLabels.Russian,
 ) {
     val busy = state.loading || state.saving
     val primaryEnabled = state.dirty && !busy && !state.readOnly && !state.hasBlockingValidationErrors()
@@ -565,22 +707,24 @@ private fun YokhanFormActionBar(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         YokhanFormActionButton(
-            text = state.secondaryAction.label(),
+            text = state.secondaryAction.label(labels),
             primary = false,
             enabled = !busy,
             colors = colors,
             typography = typography,
             onClick = { onEvent(state.secondaryAction.event()) },
             modifier = Modifier.weight(1f),
+            testTag = "form.action.${state.secondaryAction.name.lowercase()}",
         )
         YokhanFormActionButton(
-            text = if (state.saving) "SAVING..." else state.primaryAction.label(),
+            text = if (state.saving) labels.saving else state.primaryAction.label(labels),
             primary = true,
             enabled = primaryEnabled,
             colors = colors,
             typography = typography,
             onClick = { onEvent(state.primaryAction.event()) },
             modifier = Modifier.weight(1f),
+            testTag = "form.action.${state.primaryAction.name.lowercase()}",
         )
     }
 }
@@ -594,17 +738,19 @@ private fun YokhanFormActionButton(
     typography: YokhanTypography,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    testTag: String? = null,
 ) {
     val borderColor = if (primary) colors.accent.copy(alpha = 0.72f) else colors.border
     val background = if (primary) colors.accent.copy(alpha = 0.16f) else Color.Transparent
     Box(
         modifier = modifier
             .height(46.dp)
+            .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
             .clip(RoundedCornerShape(YokhanRadius.Pill))
             .background(background)
             .border(YokhanStroke.Thin, borderColor, RoundedCornerShape(YokhanRadius.Pill))
             .alpha(if (enabled) 1f else 0.44f)
-            .clickable(enabled = enabled, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -760,9 +906,9 @@ private fun YokhanFormValidationText(
             YokhanFormValidationState.Info,
             -> colors.secondary
 
-            YokhanFormValidationState.Warning -> YokhanAccent
-            YokhanFormValidationState.Error -> YokhanRed
-            YokhanFormValidationState.Success -> YokhanGreen
+            YokhanFormValidationState.Warning -> colors.accent
+            YokhanFormValidationState.Error -> colors.danger
+            YokhanFormValidationState.Success -> colors.success
         },
         fontFamily = typography.mono,
         fontSize = 11.sp,
@@ -785,12 +931,12 @@ private fun YokhanFormCaption(
     )
 }
 
-private fun YokhanFormAction.label(): String {
+internal fun YokhanFormAction.label(labels: YokhanFormLabels = YokhanFormLabels.Russian): String {
     return when (this) {
-        YokhanFormAction.Save -> "SAVE"
-        YokhanFormAction.Apply -> "APPLY"
-        YokhanFormAction.Cancel -> "CANCEL"
-        YokhanFormAction.Reset -> "RESET"
+        YokhanFormAction.Save -> labels.save
+        YokhanFormAction.Apply -> labels.apply
+        YokhanFormAction.Cancel -> labels.cancel
+        YokhanFormAction.Reset -> labels.reset
     }
 }
 

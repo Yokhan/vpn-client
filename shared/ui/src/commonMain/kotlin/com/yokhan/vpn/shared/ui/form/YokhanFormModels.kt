@@ -3,6 +3,23 @@
 import androidx.compose.runtime.Immutable
 
 @Immutable
+data class YokhanFormLabels(
+    val loading: String = "ЗАГРУЗКА...",
+    val saving: String = "СОХРАНЕНИЕ...",
+    val save: String = "СОХРАНИТЬ",
+    val apply: String = "ПРИМЕНИТЬ",
+    val cancel: String = "ОТМЕНА",
+    val reset: String = "СБРОСИТЬ",
+    val showPassword: String = "ПОКАЗАТЬ",
+    val hidePassword: String = "СКРЫТЬ",
+    val emptyOptions: String = "Нет доступных вариантов",
+) {
+    companion object {
+        val Russian = YokhanFormLabels()
+    }
+}
+
+@Immutable
 data class YokhanFormState(
     val title: String,
     val subtitle: String? = null,
@@ -128,7 +145,7 @@ sealed interface YokhanFormField {
         override val id: String,
         override val label: String,
         val value: String? = null,
-        val actionLabel: String = "OPEN",
+        val actionLabel: String = "ОТКРЫТЬ",
         override val helper: String? = null,
         override val enabled: Boolean = true,
         override val visible: Boolean = true,
@@ -222,8 +239,26 @@ fun YokhanFormState.hasBlockingValidationErrors(): Boolean {
     return sections.asSequence()
         .flatMap { it.fields.asSequence() }
         .any { field ->
-            field.visible && field.enabled && field.validation.state == YokhanFormValidationState.Error
+            field.visible && field.enabled && (
+                field.validation.state == YokhanFormValidationState.Error ||
+                    field.isMissingRequiredValue()
+                )
         }
+}
+
+private fun YokhanFormField.isMissingRequiredValue(): Boolean {
+    if (!required) return false
+    return when (this) {
+        is YokhanFormField.Text -> value.isBlank()
+        is YokhanFormField.Password -> value.isBlank()
+        is YokhanFormField.Number -> value.isBlank()
+        is YokhanFormField.Port -> value.isBlank()
+        is YokhanFormField.Select -> selectedOptionId.isBlank() || options.none { it.id == selectedOptionId }
+        is YokhanFormField.Switch,
+        is YokhanFormField.Info,
+        is YokhanFormField.Action,
+        -> false
+    }
 }
 
 private fun YokhanFormState.updateField(

@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -54,7 +56,7 @@ import com.yokhan.gates.shared.ui.route.YokhanMonoValue
 import com.yokhan.gates.shared.ui.route.YokhanRouteAction
 import com.yokhan.gates.shared.ui.route.YokhanRouteButton
 import com.yokhan.gates.shared.ui.route.YokhanRouteCard
-import com.yokhan.gates.shared.ui.route.YokhanRouteFrame
+import com.yokhan.gates.shared.ui.route.YokhanSectionLabel
 import com.yokhan.gates.shared.ui.route.YokhanStatusPill
 import com.yokhan.gates.shared.ui.route.YokhanToggleRow
 import com.yokhan.gates.shared.ui.route.yokhanOutlinedSurface
@@ -237,7 +239,7 @@ internal fun WindowsRoutesScreen(
             }
         }
 
-        YokhanRouteFrame(
+        WindowsDesktopRouteFrame(
             title = "Маршруты и сеть",
             subtitle = "Выбор активного маршрута, порядок автовыбора и правила фильтрации трафика",
             systemLabel = "03",
@@ -331,136 +333,181 @@ internal fun WindowsLogsScreen(
         if (hasFilteredLines) filteredLines.joinToString("\n") else "(нет строк по текущему фильтру)"
     }
 
-    YokhanRouteFrame(
+    val filteredChunks = remember(filteredLines, hasFilteredLines) {
+        if (hasFilteredLines) {
+            filteredLines.chunked(24).map { it.joinToString("\n") }
+        } else {
+            emptyList()
+        }
+    }
+    val logListState = rememberLazyListState()
+
+    WindowsDesktopRouteLazyFrame(
         title = "Логи",
-        systemLabel = "GATES",
+        subtitle = "Хвост журналов службы, Xray и локальных процессов (секреты скрыты)",
+        systemLabel = "06",
         spaceActive = spaceActive,
         onMenuClick = onMenuClick,
         onBack = onBack,
         bottomInsetPaddingDp = bottomInsetPaddingDp,
+        fullWidthContent = true,
+        listState = logListState,
         modifier = modifier.testTag("logs.screen"),
     ) { colors, typography ->
-        YokhanRouteCard("Источник и фильтры", colors, typography) {
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(YokhanSpacing.CompactGap),
-            ) {
-                listOf(
-                    "all" to "Все",
-                    "service" to "Служба GatesVpn",
-                    "xray" to "Xray XHTTP",
-                    "local" to "Локальные",
-                ).forEach { (key, label) ->
-                    SmallChipButton(
-                        label = label,
-                        enabled = !busy,
-                        selected = sourceFilter == key,
-                        colors = colors,
-                        typography = typography,
-                        tag = "logs.source.$key",
-                        onClick = { onSourceFilterChange(key) },
-                    )
-                }
-            }
-            Spacer(Modifier.height(YokhanSpacing.CompactGap))
-            Row(horizontalArrangement = Arrangement.spacedBy(YokhanSpacing.CompactGap)) {
-                SmallChipButton(
-                    label = "Все уровни",
-                    enabled = true,
-                    selected = levelFilter == "all",
-                    colors = colors,
-                    typography = typography,
-                    tag = "logs.level.all",
-                    onClick = { levelFilter = "all" },
-                )
-                SmallChipButton(
-                    label = "Только WARN / ERROR",
-                    enabled = true,
-                    selected = levelFilter == "warn",
-                    colors = colors,
-                    typography = typography,
-                    tag = "logs.level.warn",
-                    onClick = { levelFilter = "warn" },
-                )
-            }
-            Spacer(Modifier.height(YokhanSpacing.CompactGap))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .yokhanOutlinedSurface(colors, radius = YokhanRadius.Panel)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                BasicTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    singleLine = true,
-                    cursorBrush = SolidColor(colors.accent),
-                    textStyle = TextStyle(color = colors.primary, fontFamily = typography.mono, fontSize = 12.sp),
-                    modifier = Modifier.weight(1f).testTag("logs.search"),
-                    decorationBox = { input ->
-                        Box {
-                            if (searchQuery.isEmpty()) YokhanCaption("Фильтр по тексту лога", colors, typography)
-                            input()
-                        }
-                    },
-                )
-                if (searchQuery.isNotEmpty()) {
-                    IconButton(
-                        onClick = { searchQuery = "" },
-                        modifier = Modifier.size(24.dp).testTag("logs.search.clear"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Close,
-                            contentDescription = "Очистить фильтр логов",
-                            tint = colors.secondary,
-                            modifier = Modifier.size(16.dp),
+        item(key = "logs-controls") {
+            YokhanRouteCard("Источник и фильтры", colors, typography) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(YokhanSpacing.CompactGap),
+                ) {
+                    listOf(
+                        "all" to "Все",
+                        "service" to "Служба GatesVpn",
+                        "xray" to "Xray XHTTP",
+                        "local" to "Локальные",
+                    ).forEach { (key, label) ->
+                        SmallChipButton(
+                            label = label,
+                            enabled = !busy,
+                            selected = sourceFilter == key,
+                            colors = colors,
+                            typography = typography,
+                            tag = "logs.source.$key",
+                            onClick = { onSourceFilterChange(key) },
                         )
                     }
                 }
-            }
-            Spacer(Modifier.height(YokhanSpacing.CompactGap))
-            Row(horizontalArrangement = Arrangement.spacedBy(YokhanSpacing.CompactGap)) {
-                YokhanRouteButton(
-                    text = if (busy) "Чтение…" else "Обновить",
-                    primary = true,
-                    enabled = !busy,
-                    colors = colors,
-                    typography = typography,
-                    onClick = onRefresh,
-                    modifier = Modifier.weight(1f).testTag("logs.refresh"),
-                )
-                YokhanRouteButton(
-                    text = "Копировать",
-                    primary = false,
-                    enabled = hasFilteredLines,
-                    colors = colors,
-                    typography = typography,
-                    onClick = { onCopy(filteredText) },
-                    modifier = Modifier.weight(1f).testTag("logs.copy"),
-                )
-                YokhanRouteButton(
-                    text = "Сохранить",
-                    primary = false,
-                    enabled = hasFilteredLines,
-                    colors = colors,
-                    typography = typography,
-                    onClick = { onSave(filteredText) },
-                    modifier = Modifier.weight(1f).testTag("logs.save"),
-                )
+                Spacer(Modifier.height(YokhanSpacing.CompactGap))
+                Row(horizontalArrangement = Arrangement.spacedBy(YokhanSpacing.CompactGap)) {
+                    SmallChipButton(
+                        label = "Все уровни",
+                        enabled = true,
+                        selected = levelFilter == "all",
+                        colors = colors,
+                        typography = typography,
+                        tag = "logs.level.all",
+                        onClick = { levelFilter = "all" },
+                    )
+                    SmallChipButton(
+                        label = "Только WARN / ERROR",
+                        enabled = true,
+                        selected = levelFilter == "warn",
+                        colors = colors,
+                        typography = typography,
+                        tag = "logs.level.warn",
+                        onClick = { levelFilter = "warn" },
+                    )
+                }
+                Spacer(Modifier.height(YokhanSpacing.CompactGap))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .yokhanOutlinedSurface(colors, radius = YokhanRadius.Panel)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    BasicTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        singleLine = true,
+                        cursorBrush = SolidColor(colors.accent),
+                        textStyle = TextStyle(color = colors.primary, fontFamily = typography.mono, fontSize = 12.sp),
+                        modifier = Modifier.weight(1f).testTag("logs.search"),
+                        decorationBox = { input ->
+                            Box {
+                                if (searchQuery.isEmpty()) YokhanCaption("Фильтр по тексту лога", colors, typography)
+                                input()
+                            }
+                        },
+                    )
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(
+                            onClick = { searchQuery = "" },
+                            modifier = Modifier.size(24.dp).testTag("logs.search.clear"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "Очистить фильтр логов",
+                                tint = colors.secondary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(YokhanSpacing.CompactGap))
+                Row(horizontalArrangement = Arrangement.spacedBy(YokhanSpacing.CompactGap)) {
+                    YokhanRouteButton(
+                        text = if (busy) "Чтение…" else "Обновить",
+                        primary = true,
+                        enabled = !busy,
+                        colors = colors,
+                        typography = typography,
+                        onClick = onRefresh,
+                        modifier = Modifier.weight(1f).testTag("logs.refresh"),
+                    )
+                    YokhanRouteButton(
+                        text = "Копировать",
+                        primary = false,
+                        enabled = hasFilteredLines,
+                        colors = colors,
+                        typography = typography,
+                        onClick = { onCopy(filteredText) },
+                        modifier = Modifier.weight(1f).testTag("logs.copy"),
+                    )
+                    YokhanRouteButton(
+                        text = "Сохранить",
+                        primary = false,
+                        enabled = hasFilteredLines,
+                        colors = colors,
+                        typography = typography,
+                        onClick = { onSave(filteredText) },
+                        modifier = Modifier.weight(1f).testTag("logs.save"),
+                    )
+                }
             }
         }
 
-        YokhanRouteCard("Хвост журналов (секреты скрыты)", colors, typography) {
-            SelectionContainer {
-                Text(
-                    text = filteredText,
-                    color = colors.secondary,
-                    fontFamily = typography.mono,
-                    fontSize = 11.sp,
-                    lineHeight = 16.sp,
-                )
+        item(key = "logs-section-header") {
+            YokhanSectionLabel(
+                title = "Хвост журналов (${filteredLines.size} строк · секреты скрыты)",
+                colors = colors,
+                typography = typography,
+            )
+        }
+
+        if (!hasFilteredLines) {
+            item(key = "logs-empty") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .yokhanOutlinedSurface(colors, radius = YokhanRadius.Panel)
+                        .padding(YokhanSpacing.CardPadding),
+                ) {
+                    YokhanCaption("(нет строк по текущему фильтру)", colors, typography)
+                }
+            }
+        } else {
+            itemsIndexed(
+                items = filteredChunks,
+                key = { index, _ -> "logs-chunk-$index" },
+            ) { _, chunkText ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .yokhanOutlinedSurface(colors, radius = YokhanRadius.Panel)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = chunkText,
+                            color = colors.secondary,
+                            fontFamily = typography.mono,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                        )
+                    }
+                }
             }
         }
     }
@@ -551,7 +598,7 @@ internal fun WindowsToolsScreen(
                         YokhanRouteButton(
                             text = "Логи службы и Xray",
                             primary = false,
-                            enabled = !busy,
+                            enabled = true,
                             colors = colors,
                             typography = typography,
                             onClick = onOpenLogs,
@@ -562,7 +609,7 @@ internal fun WindowsToolsScreen(
                         YokhanRouteButton(
                             text = "История инцидентов",
                             primary = false,
-                            enabled = !busy,
+                            enabled = true,
                             colors = colors,
                             typography = typography,
                             onClick = onOpenHistory,
@@ -573,9 +620,9 @@ internal fun WindowsToolsScreen(
             }
         }
 
-        YokhanRouteFrame(
+        WindowsDesktopRouteFrame(
             title = "Диагностика",
-            systemLabel = "04",
+            systemLabel = "05",
             spaceActive = spaceActive,
             onMenuClick = onMenuClick,
             onBack = onBack,

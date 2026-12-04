@@ -154,9 +154,11 @@ class ConfigurationFragment @JvmOverloads constructor(
 
     private val importFile =
         registerForActivityResult(ActivityResultContracts.GetContent()) { file ->
-            if (file != null) runOnDefaultDispatcher {
+            if (file == null) return@registerForActivityResult
+            val appContext = context?.applicationContext ?: return@registerForActivityResult
+            runOnDefaultDispatcher {
                 try {
-                    val fileName = requireContext().contentResolver.query(file, null, null, null, null)
+                    val fileName = appContext.contentResolver.query(file, null, null, null, null)
                         ?.use { cursor ->
                             cursor.moveToFirst()
                             cursor.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME)
@@ -164,7 +166,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                         }
                     val proxies = mutableListOf<AbstractBean>()
                     if (fileName != null && fileName.endsWith(".zip", ignoreCase = true)) {
-                        val zip = ZipInputStream(requireContext().contentResolver.openInputStream(file)!!)
+                        val zip = ZipInputStream(appContext.contentResolver.openInputStream(file)!!)
                         while (true) {
                             val entry = zip.nextEntry ?: break
                             if (entry.isDirectory) continue
@@ -174,13 +176,14 @@ class ConfigurationFragment @JvmOverloads constructor(
                         }
                         zip.closeQuietly()
                     } else {
-                        val fileText = requireContext().contentResolver.openInputStream(file)!!.use {
+                        val fileText = appContext.contentResolver.openInputStream(file)!!.use {
                             it.bufferedReader().readText()
                         }
                         RawUpdater.parseRaw(fileText, fileName ?: "")?.let(proxies::addAll)
                     }
                     if (proxies.isEmpty()) {
                         onMainDispatcher {
+                            if (!isAdded || context == null) return@onMainDispatcher
                             snackbar(getString(R.string.no_proxies_found_in_file)).show()
                         }
                     } else {
@@ -188,11 +191,13 @@ class ConfigurationFragment @JvmOverloads constructor(
                     }
                 } catch (e: SubscriptionFoundException) {
                     onMainDispatcher {
-                        (requireActivity() as MainActivity).importSubscription(e.link.toUri())
+                        if (!isAdded || context == null) return@onMainDispatcher
+                        (activity as? MainActivity)?.importSubscription(e.link.toUri())
                     }
                 } catch (e: Exception) {
                     Logs.w(e)
                     onMainDispatcher {
+                        if (!isAdded || context == null) return@onMainDispatcher
                         snackbar(e.readableMessage).show()
                     }
                 }
@@ -202,17 +207,20 @@ class ConfigurationFragment @JvmOverloads constructor(
     private val exportConfig =
         registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { data ->
             if (data != null) {
+                val appContext = context?.applicationContext ?: return@registerForActivityResult
                 runOnDefaultDispatcher {
                     try {
-                        requireActivity().contentResolver.openOutputStream(data)!!
+                        appContext.contentResolver.openOutputStream(data)!!
                             .bufferedWriter()
                             .use { it.write(DataStore.serverConfig) }
                         onMainDispatcher {
+                            if (!isAdded || context == null) return@onMainDispatcher
                             snackbar(getString(R.string.action_export_msg)).show()
                         }
                     } catch (e: Exception) {
                         Logs.w(e)
                         onMainDispatcher {
+                            if (!isAdded || context == null) return@onMainDispatcher
                             snackbar(e.readableMessage).show()
                         }
                     }
@@ -391,12 +399,10 @@ class ConfigurationFragment @JvmOverloads constructor(
             title = title,
             systemLabel = stringResource(R.string.system_route_label, "02"),
             spaceActive = spaceActive,
-            onMenuClick = {
-                if (select) {
-                    activity?.finish()
-                } else {
-                    (activity as? MainActivity)?.openNavigationMenu()
-                }
+            onBack = if (select) {
+                { activity?.finish() }
+            } else {
+                null
             },
         ) { colors, typography ->
             if (!select) {
@@ -1438,8 +1444,8 @@ class ConfigurationFragment @JvmOverloads constructor(
                 })
             }
             if (profile.haveLink()) {
-                add("SN Link QR" to { showProfileQr(profile.requireBean().toUniversalLink(), profile) })
-                add("SN Link " + getString(R.string.action_export_clipboard) to {
+                add("Ссылка GATES (QR)" to { showProfileQr(profile.requireBean().toUniversalLink(), profile) })
+                add("Ссылка GATES — " + getString(R.string.action_export_clipboard) to {
                     exportToClipboard(profile.requireBean().toUniversalLink())
                 })
             }
@@ -1476,6 +1482,7 @@ class ConfigurationFragment @JvmOverloads constructor(
     }
 
     private fun importFromClipboard() {
+        if (!isAdded || context == null) return
         val text = SagerNet.getClipboardText()
         if (text.isBlank()) {
             snackbar(getString(R.string.clipboard_empty)).show()
@@ -1500,10 +1507,12 @@ class ConfigurationFragment @JvmOverloads constructor(
                             .appendQueryParameter("url", trimmed)
                             .build()
                         onMainDispatcher {
-                            (requireActivity() as MainActivity).importSubscription(subscriptionUri)
+                            if (!isAdded || context == null) return@onMainDispatcher
+                            (activity as? MainActivity)?.importSubscription(subscriptionUri)
                         }
                     } else {
                         onMainDispatcher {
+                            if (!isAdded || context == null) return@onMainDispatcher
                             snackbar(getString(R.string.no_proxies_found_in_clipboard)).show()
                         }
                     }
@@ -1512,11 +1521,13 @@ class ConfigurationFragment @JvmOverloads constructor(
                 }
             } catch (e: SubscriptionFoundException) {
                 onMainDispatcher {
-                    (requireActivity() as MainActivity).importSubscription(e.link.toUri())
+                    if (!isAdded || context == null) return@onMainDispatcher
+                    (activity as? MainActivity)?.importSubscription(e.link.toUri())
                 }
             } catch (e: Exception) {
                 Logs.w(e)
                 onMainDispatcher {
+                    if (!isAdded || context == null) return@onMainDispatcher
                     snackbar(e.readableMessage).show()
                 }
             }
@@ -1537,6 +1548,7 @@ class ConfigurationFragment @JvmOverloads constructor(
         }
         onMainDispatcher {
             DataStore.editingGroup = targetId
+            if (!isAdded || context == null) return@onMainDispatcher
             reloadData(preferredGroupId = targetId)
             snackbar(
                 resources.getQuantityString(R.plurals.added, proxies.size, proxies.size)
@@ -1550,6 +1562,7 @@ class ConfigurationFragment @JvmOverloads constructor(
             val group = SagerDatabase.groupDao.getById(groupId) ?: return@runOnDefaultDispatcher
             if (group.type != GroupType.SUBSCRIPTION) {
                 onMainDispatcher {
+                    if (!isAdded || context == null) return@onMainDispatcher
                     snackbar(R.string.group_not_subscription).show()
                 }
             } else {
@@ -1595,6 +1608,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                 .filter { it.status != 0 && it.status != 1 }
             if (unavailable.isEmpty()) return@runOnDefaultDispatcher
             onMainDispatcher {
+                if (!isAdded || context == null) return@onMainDispatcher
                 MaterialAlertDialogBuilder(requireContext())
                     .setTitle(R.string.confirm)
                     .setMessage(
@@ -1624,6 +1638,7 @@ class ConfigurationFragment @JvmOverloads constructor(
             }
             if (duplicate.isEmpty()) return@runOnDefaultDispatcher
             onMainDispatcher {
+                if (!isAdded || context == null) return@onMainDispatcher
                 MaterialAlertDialogBuilder(requireContext())
                     .setTitle(R.string.confirm)
                     .setMessage(
@@ -1643,8 +1658,11 @@ class ConfigurationFragment @JvmOverloads constructor(
 
     private fun runConnectionTest(urlMode: Boolean) {
         if (DataStore.runningTest) return
+        val appContext = context?.applicationContext ?: return
         DataStore.runningTest = true
-        snackbar(R.string.connection_test_testing).show()
+        if (isAdded && context != null) {
+            snackbar(R.string.connection_test_testing).show()
+        }
         val groupId = uiState.value.selectedGroupId
 
         runOnDefaultDispatcher {
@@ -1659,7 +1677,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                             val tested = if (urlMode) {
                                 testUrlProfile(profile, tester!!)
                             } else {
-                                testTcpProfile(profile)
+                                testTcpProfile(profile, appContext)
                             }
                             ProfileManager.updateProfile(tested)
                         }
@@ -1667,6 +1685,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                 }
                 jobs.joinAll()
                 onMainDispatcher {
+                    if (!isAdded || context == null) return@onMainDispatcher
                     snackbar(R.string.connection_test).show()
                 }
             } finally {
@@ -1685,7 +1704,7 @@ class ConfigurationFragment @JvmOverloads constructor(
         }
     }
 
-    private fun testTcpProfile(profile: ProxyEntity): ProxyEntity {
+    private fun testTcpProfile(profile: ProxyEntity, appContext: android.content.Context): ProxyEntity {
         var address = profile.requireBean().serverAddress
         if (!address.isIpAddress()) {
             try {
@@ -1697,7 +1716,7 @@ class ConfigurationFragment @JvmOverloads constructor(
         if (!address.isIpAddress()) {
             return profile.copy(
                 status = 2,
-                error = getString(R.string.connection_test_domain_not_found),
+                error = appContext.getString(R.string.connection_test_domain_not_found),
             )
         }
 
@@ -1721,15 +1740,15 @@ class ConfigurationFragment @JvmOverloads constructor(
             when {
                 !message.contains("failed:") -> profile.copy(
                     status = 2,
-                    error = getString(R.string.connection_test_timeout),
+                    error = appContext.getString(R.string.connection_test_timeout),
                 )
                 message.contains("ECONNREFUSED") -> profile.copy(
                     status = 2,
-                    error = getString(R.string.connection_test_refused),
+                    error = appContext.getString(R.string.connection_test_refused),
                 )
                 message.contains("ENETUNREACH") -> profile.copy(
                     status = 2,
-                    error = getString(R.string.connection_test_unreachable),
+                    error = appContext.getString(R.string.connection_test_unreachable),
                 )
                 else -> profile.copy(status = 3, error = message)
             }

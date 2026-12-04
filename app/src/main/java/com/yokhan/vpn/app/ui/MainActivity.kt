@@ -10,13 +10,17 @@ import android.os.Bundle
 import android.os.RemoteException
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import androidx.activity.addCallback
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.fragment.app.FragmentManager
 import androidx.fragment.app.FragmentContainerView
+import androidx.lifecycle.Lifecycle
 import androidx.preference.PreferenceDataStore
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
@@ -76,7 +80,6 @@ import com.yokhan.gates.app.ui.profile.WireGuardSettingsActivity
 import com.yokhan.gates.app.ui.shell.YokhanManualProfileProtocol
 import com.yokhan.gates.app.ui.shell.YokhanShellActivityRoute
 import com.yokhan.gates.app.ui.shell.YokhanMainShell
-import com.yokhan.gates.app.ui.shell.YokhanShellDrawerCommand
 import com.yokhan.gates.app.ui.shell.YokhanShellRoute
 import com.yokhan.gates.app.ui.shell.YokhanShellSubRoute
 import moe.matsuri.nb4a.utils.Util
@@ -90,10 +93,8 @@ class MainActivity : ThemedActivity(),
     private lateinit var fragmentHostView: View
     private val selectedRoute = mutableStateOf(YokhanShellRoute.Home)
     private val shellServiceState = mutableStateOf(BaseService.State.Idle)
-    private val drawerCommand = mutableStateOf(YokhanShellDrawerCommand())
     private val shellBanner = mutableStateOf<com.yokhan.gates.app.ui.shell.YokhanShellBanner?>(null)
     private var bannerSequence = 0L
-    private var navigationMenuOpen = false
     private var fragmentHostReady = false
     private var pendingInitialFragment = true
     private val dashboardController by lazy { DashboardController(this) }
@@ -106,10 +107,8 @@ class MainActivity : ThemedActivity(),
             YokhanMainShell(
                 selectedRoute = selectedRoute.value,
                 serviceState = shellServiceState.value,
-                drawerCommand = drawerCommand.value,
                 onRouteSelected = { route -> displayRoute(route) },
                 onActivityRouteSelected = ::openActivityRoute,
-                onDrawerOpenChanged = { navigationMenuOpen = it },
                 onFragmentHostReady = { host ->
                     fragmentHostView = host
                     onFragmentHostReady(host, savedInstanceState)
@@ -120,10 +119,6 @@ class MainActivity : ThemedActivity(),
             )
         }
         onBackPressedDispatcher.addCallback {
-            if (navigationMenuOpen) {
-                closeNavigationMenu()
-                return@addCallback
-            }
             if (supportFragmentManager.backStackEntryCount > 0) {
                 supportFragmentManager.popBackStack()
                 return@addCallback
@@ -218,7 +213,7 @@ class MainActivity : ThemedActivity(),
 
     fun urlTest(): Int {
         if (!DataStore.serviceState.connected || connection.service == null) {
-            error("not started")
+            error("Туннель не запущен")
         }
         return connection.service!!.urlTest()
     }
@@ -256,7 +251,7 @@ class MainActivity : ThemedActivity(),
         if (name.isNullOrBlank()) return
 
         group.name = group.name.takeIf { !it.isNullOrBlank() }
-            ?: ("Subscription #" + System.currentTimeMillis())
+            ?: ("Подписка #" + System.currentTimeMillis())
 
         onMainDispatcher {
 
@@ -383,10 +378,11 @@ class MainActivity : ThemedActivity(),
         }
         supportFragmentManager.beginTransaction().apply {
             replace(R.id.fragment_holder, fragment)
+            show(fragment)
+            setMaxLifecycle(fragment, Lifecycle.State.RESUMED)
             if (addToBackStack) addToBackStack(fragment::class.java.name)
         }.commitAllowingStateLoss()
         (fragment as? YokhanServiceStateConsumer)?.onShellServiceStateChanged(shellServiceState.value)
-        closeNavigationMenu()
     }
 
     fun openSubRoute(route: YokhanShellSubRoute): Boolean {
@@ -460,7 +456,12 @@ class MainActivity : ThemedActivity(),
                     FragmentManager.POP_BACK_STACK_INCLUSIVE,
                 )
             }
-            closeNavigationMenu()
+            supportFragmentManager.findFragmentById(R.id.fragment_holder)?.let { activeFragment ->
+                supportFragmentManager.beginTransaction()
+                    .show(activeFragment)
+                    .setMaxLifecycle(activeFragment, Lifecycle.State.RESUMED)
+                    .commitAllowingStateLoss()
+            }
             return true
         }
         when (route) {
@@ -471,8 +472,13 @@ class MainActivity : ThemedActivity(),
                         FragmentManager.POP_BACK_STACK_INCLUSIVE,
                     )
                 }
+                supportFragmentManager.findFragmentById(R.id.fragment_holder)?.let { activeFragment ->
+                    supportFragmentManager.beginTransaction()
+                        .hide(activeFragment)
+                        .setMaxLifecycle(activeFragment, Lifecycle.State.STARTED)
+                        .commitAllowingStateLoss()
+                }
                 dashboardController.onShown()
-                closeNavigationMenu()
             }
 
             YokhanShellRoute.Configuration -> {
@@ -517,7 +523,11 @@ class MainActivity : ThemedActivity(),
             connectedAtElapsedMs > 0L -> connectedAtElapsedMs
             else -> runCatching { connection.service?.connectedElapsedMs ?: 0L }.getOrDefault(0L)
         }
-        dashboardController.updateConnectionState(state, resolvedConnectedElapsed)
+        dashboardController.updateConnectionState(
+            state = state,
+            serviceConnectedAtElapsedMs = resolvedConnectedElapsed,
+            errorMessage = msg,
+        )
         if (state == BaseService.State.Connected || msg != null) {
             val appContext = applicationContext
             lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
@@ -551,7 +561,20 @@ class MainActivity : ThemedActivity(),
         } else {
             findViewById(android.R.id.content) ?: window.decorView
         }
-        return Snackbar.make(root, text, Snackbar.LENGTH_LONG)
+        return Snackbar.make(root, text, Snackbar.LENGTH_LONG).apply {
+            val navBarInset = ViewCompat.getRootWindowInsets(root)
+                ?.getInsets(WindowInsetsCompat.Type.navigationBars())
+                ?.bottom
+                ?: 0
+            val bottomOffsetPx = navBarInset + (84f * resources.displayMetrics.density).toInt()
+            val params = view.layoutParams
+            if (params is ViewGroup.MarginLayoutParams) {
+                params.bottomMargin += bottomOffsetPx
+                view.layoutParams = params
+            } else {
+                view.translationY = -bottomOffsetPx.toFloat()
+            }
+        }
     }
 
     override fun stateChanged(state: BaseService.State, profileName: String?, msg: String?) {
@@ -676,20 +699,9 @@ class MainActivity : ThemedActivity(),
         }
     }
 
-    fun openNavigationMenu() {
-        closeNavigationMenu()
-    }
+    fun openNavigationMenu() = Unit
 
-    private fun closeNavigationMenu() {
-        val current = drawerCommand.value
-        if (current.open) {
-            drawerCommand.value = YokhanShellDrawerCommand(current.sequence + 1, open = false)
-        }
-    }
-
-    override fun openDashboardMenu() {
-        openNavigationMenu()
-    }
+    override fun openDashboardMenu() = Unit
 
     override fun toggleDashboardConnection() {
         toggleConnection()

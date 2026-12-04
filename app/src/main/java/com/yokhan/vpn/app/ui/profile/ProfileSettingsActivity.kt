@@ -1,4 +1,4 @@
-﻿package com.yokhan.gates.app.ui.profile
+package com.yokhan.gates.app.ui.profile
 
 import android.annotation.SuppressLint
 import android.content.DialogInterface
@@ -71,9 +71,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
         override fun AlertDialog.Builder.prepare(listener: DialogInterface.OnClickListener) {
             setTitle(R.string.unsaved_changes_prompt)
             setPositiveButton(R.string.yes) { _, _ ->
-                runOnDefaultDispatcher {
-                    (requireActivity() as ProfileSettingsActivity<*>).saveAndExit()
-                }
+                (requireActivity() as ProfileSettingsActivity<*>).onApplyRequested()
             }
             setNegativeButton(R.string.no) { _, _ ->
                 requireActivity().finish()
@@ -106,6 +104,13 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
     abstract fun T.init()
     abstract fun T.serialize()
     protected open fun useComposeProfileForm(): Boolean = false
+    protected open fun showsToolbarApplyAction(): Boolean = true
+
+    protected open fun onApplyRequested() {
+        runOnDefaultDispatcher {
+            saveAndExit()
+        }
+    }
 
     @Composable
     protected open fun ComposeProfileContent() {
@@ -115,6 +120,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
     private var editingGroupType: Int? = null
     private var basicGroupCount = 0
     private var movableGroups: List<ProxyGroup> = emptyList()
+    private var moveDialog: AlertDialog? = null
     protected var isSubscription by Delegates.notNull<Boolean>()
     private var composeCustomCallback: ((String) -> Unit)? = null
     private var composeCustomOutboundCallback: ((String) -> Unit)? = null
@@ -209,16 +215,18 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
             val editingGroup = DataStore.editingGroup
             ProfileManager.createProfile(editingGroup, createEntity().apply { serialize() })
         } else {
-            if (proxyEntity == null) {
-                finish()
+            val entity = proxyEntity
+            if (entity == null) {
+                onMainDispatcher { finish() }
                 return
             }
-            if (proxyEntity!!.id == DataStore.selectedProxy) {
-                SagerNet.stopService()
+            val shouldReload = entity.id == DataStore.selectedProxy && DataStore.serviceState.started
+            ProfileManager.updateProfile(entity.apply { (requireBean() as T).serialize() })
+            if (shouldReload) {
+                runOnIoDispatcher { SagerNet.reloadService() }
             }
-            ProfileManager.updateProfile(proxyEntity!!.apply { (requireBean() as T).serialize() })
         }
-        finish()
+        onMainDispatcher { finish() }
 
     }
 
@@ -226,6 +234,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         menuInflater.inflate(R.menu.profile_config_menu, menu)
+        menu.findItem(R.id.action_apply)?.isVisible = showsToolbarApplyAction()
         menu.findItem(R.id.action_move)?.apply {
             if (DataStore.editingId != 0L // not new profile
                 && editingGroupType == GroupType.BASIC // not in subscription group
@@ -257,6 +266,8 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
     }
 
     override fun onDestroy() {
+        moveDialog?.dismiss()
+        moveDialog = null
         DataStore.profileCacheStore.unregisterChangeListener(this)
         super.onDestroy()
     }
@@ -295,9 +306,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
             }
 
             R.id.action_apply -> {
-                runOnDefaultDispatcher {
-                    saveAndExit()
-                }
+                onApplyRequested()
                 true
             }
 
@@ -336,7 +345,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
                     .setLongLabel(ent.displayName())
                     .setIcon(
                         IconCompat.createWithResource(
-                            this, R.drawable.ic_qu_shadowsocks_launcher
+                            this, R.mipmap.ic_gates_launcher
                         )
                     ).setIntent(Intent(
                         this, QuickToggleShortcut::class.java
@@ -377,13 +386,16 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
 
     private fun showMoveProfileDialog() {
         val ent = proxyEntity ?: return
+        moveDialog?.dismiss()
         val view = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             movableGroups.forEach { group ->
                 addView(createMoveGroupRow(group, ent))
             }
         }
-        MaterialAlertDialogBuilder(this).setView(ScrollView(this).apply { addView(view) }).show()
+        moveDialog = MaterialAlertDialogBuilder(this)
+            .setView(ScrollView(this).apply { addView(view) })
+            .show()
     }
 
     private fun createMoveGroupRow(
@@ -439,6 +451,8 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
                             GroupManager.postUpdate(newGroupId)
                             DataStore.editingGroup = newGroupId
                             runOnMainDispatcher {
+                                moveDialog?.dismiss()
+                                moveDialog = null
                                 finish()
                             }
                         }
@@ -523,9 +537,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
             }
 
             R.id.action_apply -> {
-                runOnDefaultDispatcher {
-                    activity?.saveAndExit()
-                }
+                activity?.onApplyRequested()
                 true
             }
 
@@ -569,7 +581,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
                     .setLongLabel(ent.displayName())
                     .setIcon(
                         IconCompat.createWithResource(
-                            activity, R.drawable.ic_qu_shadowsocks_launcher
+                            activity, R.mipmap.ic_gates_launcher
                         )
                     ).setIntent(Intent(
                         context, QuickToggleShortcut::class.java
@@ -583,17 +595,21 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
             R.id.action_move -> {
                 val activity = requireActivity() as ProfileSettingsActivity<*>
                 val ent = activity.proxyEntity!!
+                var dialog: AlertDialog? = null
                 val view = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
 
                     activity.movableGroups.forEach { group ->
-                        addView(createMoveGroupRow(activity, group, ent))
+                        addView(createMoveGroupRow(activity, group, ent) {
+                            dialog?.dismiss()
+                            dialog = null
+                        })
                     }
                 }
                 val scrollView = ScrollView(context).apply {
                     addView(view)
                 }
-                MaterialAlertDialogBuilder(activity).setView(scrollView).show()
+                dialog = MaterialAlertDialogBuilder(activity).setView(scrollView).show()
                 true
             }
 
@@ -604,6 +620,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
             activity: ProfileSettingsActivity<*>,
             group: ProxyGroup,
             ent: ProxyEntity,
+            onMoved: () -> Unit,
         ): View {
             val context = requireContext()
             return MaterialCardView(context).apply {
@@ -655,6 +672,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
                                 GroupManager.postUpdate(newGroupId)
                                 DataStore.editingGroup = newGroupId
                                 runOnMainDispatcher {
+                                    onMoved()
                                     activity.finish()
                                 }
                             }

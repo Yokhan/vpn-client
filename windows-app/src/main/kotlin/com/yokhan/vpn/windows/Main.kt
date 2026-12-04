@@ -60,6 +60,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.WindowPlacement
+import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.yokhan.gates.shared.domain.ConnectionStatus
@@ -96,6 +98,8 @@ import java.awt.FileDialog
 import java.awt.Frame
 import java.awt.Point
 import java.awt.Window as AwtWindow
+import java.awt.event.WindowEvent
+import java.awt.event.WindowFocusListener
 import java.io.File
 import java.nio.file.Path
 import javax.swing.RootPaneContainer
@@ -158,13 +162,29 @@ fun main(args: Array<String>) {
         null
     }
     val savedWindowPrefs = if (qa == null) WindowsWindowBoundsStore.load() else WindowsWindowSizePrefs(430, 820)
+    val restoredWindowPosition = if (qa == null && savedWindowPrefs.xDp != null && savedWindowPrefs.yDp != null) {
+        WindowsWindowBoundsStore.clampToVisibleMonitors(
+            xDp = savedWindowPrefs.xDp,
+            yDp = savedWindowPrefs.yDp,
+            widthDp = savedWindowPrefs.widthDp,
+            heightDp = savedWindowPrefs.heightDp,
+        )?.let { (cx, cy) -> WindowPosition.Absolute(cx.dp, cy.dp) } ?: WindowPosition.PlatformDefault
+    } else {
+        WindowPosition.PlatformDefault
+    }
 
     try {
         application {
             DisposableEffect(qa) { onDispose { qa?.close() } }
             val windowState = rememberWindowState(
+                placement = if (qa == null && savedWindowPrefs.maximized) WindowPlacement.Maximized else WindowPlacement.Floating,
+                position = restoredWindowPosition,
                 size = if (qa != null) DpSize(AppWidth, AppHeight) else DpSize(savedWindowPrefs.widthDp.dp, savedWindowPrefs.heightDp.dp),
             )
+            var lastFloatingWidth by remember { mutableStateOf(savedWindowPrefs.widthDp) }
+            var lastFloatingHeight by remember { mutableStateOf(savedWindowPrefs.heightDp) }
+            var lastFloatingX by remember { mutableStateOf(savedWindowPrefs.xDp) }
+            var lastFloatingY by remember { mutableStateOf(savedWindowPrefs.yDp) }
             val trayEnabled = qa == null
             var windowVisible by remember { mutableStateOf(!launchedFromAutostart) }
             val trayActions = remember { Channel<String>(Channel.UNLIMITED) }
@@ -188,11 +208,27 @@ fun main(args: Array<String>) {
             }
 
             if (qa == null) {
-                LaunchedEffect(windowState.size) {
+                LaunchedEffect(windowState.size, windowState.position, windowState.placement) {
+                    if (windowState.placement == WindowPlacement.Floating) {
+                        val w = windowState.size.width.value.toInt()
+                        val h = windowState.size.height.value.toInt()
+                        if (w >= 400 && h >= 620) {
+                            lastFloatingWidth = w
+                            lastFloatingHeight = h
+                        }
+                        val pos = windowState.position
+                        if (pos is WindowPosition.Absolute && !pos.x.value.isNaN() && !pos.y.value.isNaN()) {
+                            lastFloatingX = pos.x.value.toInt()
+                            lastFloatingY = pos.y.value.toInt()
+                        }
+                    }
                     delay(450)
                     WindowsWindowBoundsStore.save(
-                        widthDp = windowState.size.width.value.toInt(),
-                        heightDp = windowState.size.height.value.toInt(),
+                        widthDp = lastFloatingWidth,
+                        heightDp = lastFloatingHeight,
+                        xDp = lastFloatingX,
+                        yDp = lastFloatingY,
+                        maximized = windowState.placement == WindowPlacement.Maximized,
                     )
                 }
             }
@@ -512,6 +548,7 @@ private fun WindowsApp(
     var inAppDragPointInRoot by remember { mutableStateOf<Offset?>(null) }
     var probeOutput by remember { mutableStateOf("") }
     var logText by remember { mutableStateOf("") }
+    var logsLoading by remember { mutableStateOf(false) }
     var logSourceFilter by remember { mutableStateOf("all") }
     var toolsStatusSummary by remember { mutableStateOf("") }
     var toolsOutput by remember { mutableStateOf("") }
@@ -1243,6 +1280,38 @@ private fun WindowsApp(
         }
     }
 
+    fun launchRemoveAppRoutingTargets(targets: List<String>, proxy: Boolean) {
+        val clean = targets.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (clean.isEmpty()) return
+        val command = if (proxy) "remove-app-proxy" else "remove-app-direct"
+        if (qa != null) {
+            clean.forEach { target ->
+                appRoutingState = windowsQaRoutingChange(appRoutingState, command, target)
+            }
+            return
+        }
+        scope.launch {
+            if (busy) return@launch
+            runWindowsUiAction(
+                setBusy = { busy = it },
+                onFailure = {
+                    lastMessage = it
+                    lastMessageIsError = true
+                },
+            ) {
+                var lastResult = RuntimeCommandResult(0, "")
+                for (target in clean) {
+                    val resolved = withContext(Dispatchers.IO) { controller.resolveAppTarget(target) }
+                    lastResult = withContext(Dispatchers.IO) { controller.run(command, resolved) }
+                    if (lastResult.exitCode != 0) break
+                }
+                appRoutingState = withContext(Dispatchers.IO) { controller.appRoutingState() }
+                lastMessage = windowsUiResultMessage(command, lastResult)
+                lastMessageIsError = lastResult.exitCode != 0
+            }
+        }
+    }
+
     fun launchMoveAppRouting(target: String, toProxy: Boolean) {
         if (qa != null) {
             appRoutingState = windowsQaRoutingChange(appRoutingState, if (toProxy) "remove-app-direct" else "remove-app-proxy", target)
@@ -1316,12 +1385,17 @@ private fun WindowsApp(
             return
         }
         scope.launch {
-            if (busy) return@launch
-            runWindowsUiAction(
-                setBusy = { busy = it },
-                onFailure = { lastMessage = it },
-            ) {
+            if (logsLoading) return@launch
+            logsLoading = true
+            try {
                 logText = withContext(Dispatchers.IO) { controller.readDiagnosticLogs(filter) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                lastMessage = "Не удалось прочитать логи."
+                lastMessageIsError = true
+            } finally {
+                logsLoading = false
             }
         }
     }
@@ -1371,20 +1445,13 @@ private fun WindowsApp(
                 routeStack.push(WindowsRoute.Routing)
             }
         }
-        if (qa != null) {
-            applyRoute()
-            return
-        }
+        applyRoute()
+        if (qa != null) return
         scope.launch {
-            if (busy) return@launch
-            runWindowsUiAction(
-                setBusy = { busy = it },
-                onFailure = { lastMessage = it },
-            ) {
+            runCatching {
                 appRoutingState = withContext(Dispatchers.IO) { controller.appRoutingState() }
-                applyRoute()
+                runningApps = withContext(Dispatchers.IO) { controller.listRunningApps() }
             }
-            refreshRunningApps()
         }
     }
 
@@ -1689,11 +1756,12 @@ private fun WindowsApp(
                                     onFailure = { lastMessage = it },
                                 ) {
                                     val content = withContext(Dispatchers.IO) { action.file.readText(Charsets.UTF_8) }
+                                    val trimmedContent = content.trimStart('\uFEFF').trim()
                                     val result = withContext(Dispatchers.IO) {
-                                        if (action.file.extension.equals("json", ignoreCase = true)) {
-                                            controller.storeImportedProfile("manual", content)
+                                        if (isDroppedJsonProfileContent(action.file.extension, trimmedContent)) {
+                                            controller.storeImportedProfile("manual", trimmedContent)
                                         } else {
-                                            controller.run("import-sub", content.trim())
+                                            controller.run("import-sub", trimmedContent)
                                         }
                                     }
                                     val snapshot = loadWindowsUiSnapshot(
@@ -1707,6 +1775,7 @@ private fun WindowsApp(
                                     availableRoutes = snapshot.routes
                                     appRoutingState = snapshot.appRouting
                                     lastMessage = windowsUiResultMessage("import-sub", result)
+                                    lastMessageIsError = result.exitCode != 0
                                     if (result.exitCode == 0) {
                                         accessFailure = null
                                         accessPending = false
@@ -1740,7 +1809,37 @@ private fun WindowsApp(
         }
         onDispose {
             externalDragPointInRoot = null
+            inAppDragPointInRoot = null
+            inAppDragLabel = null
             dropTarget?.uninstall()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            inAppDragPointInRoot = null
+            inAppDragLabel = null
+            externalDragPointInRoot = null
+        }
+    }
+
+    DisposableEffect(ownerWindow) {
+        val focusListener = object : WindowFocusListener {
+            override fun windowGainedFocus(e: WindowEvent?) = Unit
+            override fun windowLostFocus(e: WindowEvent?) {
+                EventQueue.invokeLater {
+                    inAppDragPointInRoot = null
+                    inAppDragLabel = null
+                    externalDragPointInRoot = null
+                }
+            }
+        }
+        ownerWindow?.addWindowFocusListener(focusListener)
+        onDispose {
+            ownerWindow?.removeWindowFocusListener(focusListener)
+            inAppDragPointInRoot = null
+            inAppDragLabel = null
+            externalDragPointInRoot = null
         }
     }
 
@@ -1767,13 +1866,13 @@ private fun WindowsApp(
                                 pendingDroppedPaths = emptyList()
                                 true
                             }
-                            !busy && effectiveRoute != WindowsRoute.Access && routeStack.entries.size > 1 -> {
+                            effectiveRoute != WindowsRoute.Access && routeStack.entries.size > 1 -> {
                                 routeStack = routeStack.popBack()
                                 true
                             }
                             else -> false
                         }
-                    } else if (keyEvent.isCtrlPressed && !busy) {
+                    } else if (keyEvent.isCtrlPressed) {
                         if (keyEvent.key == Key.V && (effectiveRoute == WindowsRoute.Dashboard || effectiveRoute == WindowsRoute.Access)) {
                             val clip = clipboardManager.getText()?.text?.trim().orEmpty()
                             if (clip.startsWith("http", ignoreCase = true) || clip.startsWith("gates://", ignoreCase = true)) {
@@ -1792,6 +1891,8 @@ private fun WindowsApp(
                                 Key.Two -> { navigateToRoute(WindowsRoute.Routing); true }
                                 Key.Three -> { navigateToRoute(WindowsRoute.Routes); true }
                                 Key.Four -> { navigateToRoute(WindowsRoute.Settings); true }
+                                Key.Five -> { navigateToRoute(WindowsRoute.Tools); true }
+                                Key.Six -> { navigateToRoute(WindowsRoute.Logs); true }
                                 Key.F -> {
                                     navigateToRoute(WindowsRoute.Routing)
                                     scope.launch {
@@ -1803,11 +1904,11 @@ private fun WindowsApp(
                                 Key.R -> {
                                     when (effectiveRoute) {
                                         WindowsRoute.Routing -> {
-                                            refreshRunningApps()
+                                            if (!busy) refreshRunningApps()
                                             refreshActiveNetworkApps()
                                         }
                                         WindowsRoute.Tools -> {
-                                            refreshToolsStatus()
+                                            if (!busy) refreshToolsStatus()
                                             refreshActiveNetworkApps()
                                         }
                                         WindowsRoute.Logs -> refreshLogs(logSourceFilter)
@@ -2013,6 +2114,7 @@ private fun WindowsApp(
                                         overDirect -> launchAppRouting("Исключение", "add-app-direct", target)
                                     }
                                 },
+                                onRemoveTargets = { targets, proxy -> launchRemoveAppRoutingTargets(targets, proxy) },
                                 bottomInsetPaddingDp = desktopBottomInset,
                                 activeNetworkContent = { colors, typography ->
                                     WindowsActiveConnectionsCard(
@@ -2073,7 +2175,7 @@ private fun WindowsApp(
                             WindowsLogsScreen(
                                 logText = logText,
                                 sourceFilter = logSourceFilter,
-                                busy = busy,
+                                busy = logsLoading,
                                 spaceActive = windowSpaceActive,
                                 statusMessage = lastMessage,
                                 bottomInsetPaddingDp = desktopBottomInset,
@@ -2320,9 +2422,6 @@ private fun WindowsApp(
                                     accessFailure = null
                                     accessPending = false
                                     routeStack = routeStack.push(WindowsRoute.Access)
-                                },
-                                onApps = {
-                                    launchLoadAppRouting(asTopTab = false)
                                 },
                                 onUpdate = {
                                     launchRuntime("Обновление", "check-update")
@@ -2572,7 +2671,7 @@ private fun WindowsApp(
                                     selectedKey = routeStack.bottomNavSelectedKey(effectiveRoute),
                                     items = navItems,
                                     colors = windowPalette,
-                                    enabled = !busy,
+                                    enabled = true,
                                     onSelect = { destination ->
                                         val target = WindowsRoute.entries.firstOrNull { it.qaName == destination }
                                             ?: return@GatesBottomNavigation
@@ -2795,17 +2894,13 @@ private fun activeRouteLabel(route: String): String =
         else -> route
     }
 
+internal fun isDroppedJsonProfileContent(extension: String, content: String): Boolean {
+    if (extension.equals("json", ignoreCase = true)) return true
+    return content.trimStart('\uFEFF').trim().startsWith("{")
+}
+
 private fun routeProtocol(route: String): VpnProtocol =
-    when (route) {
-        "xhttp", "bridge", "relay", "nl-tcp" -> VpnProtocol.Vless
-        else -> VpnProtocol.Unknown
-    }
+    windowsRouteProtocol(route)
 
 private fun routeProtocolLabel(route: String): String =
-    when (route) {
-        "xhttp" -> "XHTTP"
-        "bridge", "relay", "nl-tcp" -> "VLESS"
-        "naive" -> "HTTPS"
-        "hy2", "se-hy2" -> "HYSTERIA2"
-        else -> "AUTO"
-    }
+    windowsRouteProtocolLabel(route)

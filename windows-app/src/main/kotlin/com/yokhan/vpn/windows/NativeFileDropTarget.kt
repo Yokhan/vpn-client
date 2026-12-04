@@ -20,6 +20,45 @@ import javax.swing.SwingUtilities
 private const val SUPPORTED_DROP_ACTIONS =
     DnDConstants.ACTION_COPY_OR_MOVE or DnDConstants.ACTION_LINK
 
+internal interface NativeDropEventOps {
+    fun isFileListFlavorSupported(): Boolean
+    val dropAction: Int
+    fun acceptDrop(action: Int)
+    fun rejectDrop()
+    fun readFiles(): List<File>
+    fun dropComplete(success: Boolean)
+}
+
+internal fun chooseNativeDropAction(requestedAction: Int): Int {
+    val masked = requestedAction and SUPPORTED_DROP_ACTIONS
+    return if (masked != 0) masked else DnDConstants.ACTION_COPY
+}
+
+internal fun handleNativeFileDrop(
+    ops: NativeDropEventOps,
+    onDragCleared: () -> Unit,
+    onFilesAccepted: (List<File>) -> Unit,
+) {
+    onDragCleared()
+    if (!ops.isFileListFlavorSupported()) {
+        ops.rejectDrop()
+        return
+    }
+    ops.acceptDrop(chooseNativeDropAction(ops.dropAction))
+    var dropSucceeded = false
+    try {
+        val files = ops.readFiles().filter { it.exists() }
+        if (files.isNotEmpty()) {
+            onFilesAccepted(files)
+            dropSucceeded = true
+        }
+    } catch (_: Exception) {
+        dropSucceeded = false
+    } finally {
+        ops.dropComplete(dropSucceeded)
+    }
+}
+
 class NativeFileDropTarget(
     private val component: Component,
     private val onDragLocationChanged: (Point?) -> Unit = {},
@@ -116,25 +155,34 @@ class NativeFileDropTarget(
                     }
 
                     override fun drop(event: DropTargetDropEvent) {
-                        onDragLocationChanged(null)
-                        val files = runCatching {
-                            if (!event.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
-                                event.rejectDrop()
-                                return
-                            }
-                            event.acceptDrop(chooseDragAction(event.dropAction))
-                            @Suppress("UNCHECKED_CAST")
-                            (event.transferable.getTransferData(DataFlavor.javaFileListFlavor) as List<File>)
-                                .filter { it.exists() }
-                        }.getOrElse {
-                            event.rejectDrop()
-                            return
-                        }
                         val rootPoint = toRootPoint(target, event.location)
-                        if (files.isNotEmpty()) {
-                            onFilesDropped(files, rootPoint)
-                        }
-                        event.dropComplete(files.isNotEmpty())
+                        handleNativeFileDrop(
+                            ops = object : NativeDropEventOps {
+                                override fun isFileListFlavorSupported(): Boolean =
+                                    event.isDataFlavorSupported(DataFlavor.javaFileListFlavor)
+
+                                override val dropAction: Int
+                                    get() = event.dropAction
+
+                                override fun acceptDrop(action: Int) {
+                                    event.acceptDrop(action)
+                                }
+
+                                override fun rejectDrop() {
+                                    event.rejectDrop()
+                                }
+
+                                @Suppress("UNCHECKED_CAST")
+                                override fun readFiles(): List<File> =
+                                    (event.transferable.getTransferData(DataFlavor.javaFileListFlavor) as? List<File>).orEmpty()
+
+                                override fun dropComplete(success: Boolean) {
+                                    event.dropComplete(success)
+                                }
+                            },
+                            onDragCleared = { onDragLocationChanged(null) },
+                            onFilesAccepted = { files -> onFilesDropped(files, rootPoint) },
+                        )
                     }
                 },
                 true,

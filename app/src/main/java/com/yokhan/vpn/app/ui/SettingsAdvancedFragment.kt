@@ -1,4 +1,4 @@
-﻿package com.yokhan.gates.app.ui
+package com.yokhan.gates.app.ui
 
 import android.content.Intent
 import android.os.Build
@@ -8,6 +8,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.ComposeView
@@ -59,12 +60,32 @@ class SettingsAdvancedFragment : ToolbarFragment() {
         ensureAdvancedDefaults()
         formState.value = validateSettingsForm(buildSettingsForm())
         mountComposeForm(view)
+        requireActivity().onBackPressedDispatcher.addCallback(
+            viewLifecycleOwner,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (formState.value?.dirty == true) {
+                        confirmDiscardOrSaveAndExit()
+                    } else {
+                        isEnabled = false
+                        parentFragmentManager.popBackStack()
+                    }
+                }
+            },
+        )
     }
 
     override fun onResume() {
         super.onResume()
-        if (formState.value == null) {
+        val current = formState.value
+        if (current == null) {
             formState.value = validateSettingsForm(buildSettingsForm())
+        } else {
+            updateActionValue(
+                FieldUsbBridge,
+                getString(if (DataStore.enableUsbBridge) R.string.on else R.string.off),
+            )
+            formState.value = formState.value?.let(::validateSettingsForm)
         }
     }
 
@@ -80,12 +101,34 @@ class SettingsAdvancedFragment : ToolbarFragment() {
                     )
                     setContent {
                         formState.value?.let { state ->
-                            YokhanFormScreen(state = state, onEvent = ::handleFormEvent)
+                            YokhanFormScreen(
+                                state = state,
+                                onEvent = ::handleFormEvent,
+                                bottomInsetPaddingDp = 88,
+                            )
                         }
                     }
                 },
             )
         }
+    }
+
+    private fun confirmDiscardOrSaveAndExit() {
+        if (!isAdded || context == null) return
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.confirm)
+            .setMessage(R.string.unsaved_changes_prompt)
+            .setPositiveButton(R.string.yes) { _, _ ->
+                if (applySettings()) {
+                    parentFragmentManager.popBackStack()
+                }
+            }
+            .setNegativeButton(R.string.no) { _, _ ->
+                formState.value = formState.value?.copy(dirty = false)
+                parentFragmentManager.popBackStack()
+            }
+            .setNeutralButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun handleFormEvent(event: YokhanFormEvent) {
@@ -208,15 +251,15 @@ class SettingsAdvancedFragment : ToolbarFragment() {
                         ),
                         YokhanFormField.Action(
                             id = FieldLogBufferSize,
-                            label = "Log buffer size",
-                            value = "${effectiveLogBufferSize()} KB",
-                            actionLabel = "EDIT",
+                            label = "Размер буфера логов",
+                            value = "${effectiveLogBufferSize()} КБ",
+                            actionLabel = getString(R.string.edit).uppercase(),
                         ),
                         YokhanFormField.Action(
                             id = FieldGlobalConfig,
                             label = getString(R.string.custom_config),
                             value = configSummary(),
-                            actionLabel = "EDIT",
+                            actionLabel = getString(R.string.edit).uppercase(),
                         ),
                     ),
                 ),
@@ -234,7 +277,7 @@ class SettingsAdvancedFragment : ToolbarFragment() {
                             id = FieldProxyAppsManager,
                             label = getString(R.string.settings_manage_apps),
                             value = getString(R.string.proxied_apps_summary),
-                            actionLabel = "OPEN",
+                            actionLabel = getString(R.string.usb_bridge_open),
                         ),
                         YokhanFormField.Switch(
                             id = Key.STEALTH_MODE,
@@ -456,7 +499,7 @@ class SettingsAdvancedFragment : ToolbarFragment() {
                                     validation = if (port == null || port !in 1..65535) {
                                         YokhanFormValidation(
                                             state = YokhanFormValidationState.Error,
-                                            message = "Port must be 1-65535",
+                                            message = "Порт должен быть в диапазоне 1–65535",
                                         )
                                     } else {
                                         YokhanFormValidation()
@@ -472,7 +515,7 @@ class SettingsAdvancedFragment : ToolbarFragment() {
                                     validation = if (mtu == null || mtu < 128) {
                                         YokhanFormValidation(
                                             state = YokhanFormValidationState.Error,
-                                            message = "MTU must be 128 or higher",
+                                            message = "MTU должен быть не меньше 128",
                                         )
                                     } else {
                                         YokhanFormValidation()
@@ -491,10 +534,10 @@ class SettingsAdvancedFragment : ToolbarFragment() {
         )
     }
 
-    private fun applySettings() {
-        val state = formState.value?.let(::validateSettingsForm) ?: return
+    private fun applySettings(): Boolean {
+        val state = formState.value?.let(::validateSettingsForm) ?: return false
         formState.value = state
-        if (state.hasBlockingValidationErrors()) return
+        if (state.hasBlockingValidationErrors()) return false
 
         val before = SettingsSnapshot.capture()
         writeSettings(state)
@@ -517,6 +560,7 @@ class SettingsAdvancedFragment : ToolbarFragment() {
         }
         (activity as? MainActivity)?.refreshNavMenu(DataStore.enableClashAPI && !DataStore.stealthMode)
         formState.value = validateSettingsForm(buildSettingsForm(dirty = false))
+        return true
     }
 
     private fun writeSettings(state: YokhanFormState) {
@@ -595,12 +639,12 @@ class SettingsAdvancedFragment : ToolbarFragment() {
             selectAll()
         }
         MaterialAlertDialogBuilder(requireContext())
-            .setTitle("Log buffer size (KB)")
+            .setTitle("Размер буфера логов (КБ)")
             .setView(input)
             .setPositiveButton(android.R.string.ok) { _, _ ->
                 DataStore.logBufSize = input.text.toString().toIntOrNull()?.takeIf { it > 0 } ?: 50
                 needRestart()
-                updateActionValue(FieldLogBufferSize, "${effectiveLogBufferSize()} KB")
+                updateActionValue(FieldLogBufferSize, "${effectiveLogBufferSize()} КБ")
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()

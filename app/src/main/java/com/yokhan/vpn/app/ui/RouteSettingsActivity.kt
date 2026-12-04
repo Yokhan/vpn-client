@@ -1,4 +1,4 @@
-﻿package com.yokhan.gates.app.ui
+package com.yokhan.gates.app.ui
 
 import android.app.Activity
 import android.content.DialogInterface
@@ -281,7 +281,7 @@ class RouteSettingsActivity : ThemedActivity() {
                             id = Key.SERVER_CONFIG,
                             label = getString(R.string.custom_config),
                             value = configSummary(),
-                            actionLabel = "EDIT",
+                            actionLabel = "ИЗМЕНИТЬ",
                         ),
                     ),
                 ),
@@ -293,50 +293,50 @@ class RouteSettingsActivity : ThemedActivity() {
                             id = Key.ROUTE_PACKAGES,
                             label = getString(R.string.apps),
                             value = appsSummary(),
-                            actionLabel = "SELECT",
+                            actionLabel = "ВЫБРАТЬ",
                         ),
                         YokhanFormField.Text(
                             id = Key.ROUTE_DOMAIN,
-                            label = "domain",
+                            label = "домен",
                             value = DataStore.routeDomain,
                             mode = YokhanFormTextMode.Multiline,
                         ),
                         YokhanFormField.Text(
                             id = Key.ROUTE_IP,
-                            label = "dst ip",
+                            label = "IP назначения",
                             value = DataStore.routeIP,
                             mode = YokhanFormTextMode.Multiline,
                         ),
                         YokhanFormField.Text(
                             id = Key.ROUTE_PORT,
-                            label = "dst port",
+                            label = "порт назначения",
                             value = DataStore.routePort,
                         ),
                         YokhanFormField.Text(
                             id = Key.ROUTE_SOURCE,
-                            label = "src ip",
+                            label = "IP источника",
                             value = DataStore.routeSource,
                             mode = YokhanFormTextMode.Multiline,
                         ),
                         YokhanFormField.Text(
                             id = Key.ROUTE_SOURCE_PORT,
-                            label = "src port",
+                            label = "порт источника",
                             value = DataStore.routeSourcePort,
                         ),
                         YokhanFormField.Select(
                             id = Key.ROUTE_NETWORK,
-                            label = "network",
+                            label = "сеть",
                             options = arrayOptions(R.array.route_protocol_entry, R.array.route_protocol_value),
                             selectedOptionId = DataStore.routeNetwork,
                         ),
                         YokhanFormField.Text(
                             id = Key.ROUTE_PROTOCOL,
-                            label = "protocol",
+                            label = "протокол",
                             value = DataStore.routeProtocol,
                         ),
                         YokhanFormField.Select(
                             id = Key.ROUTE_OUTBOUND,
-                            label = "outbound",
+                            label = "исходящий маршрут",
                             options = outboundOptions(),
                             selectedOptionId = DataStore.routeOutbound.toString(),
                         ),
@@ -398,6 +398,7 @@ class RouteSettingsActivity : ThemedActivity() {
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         menuInflater.inflate(R.menu.profile_config_menu, menu)
+        menu.findItem(R.id.action_apply)?.isVisible = false
         return true
     }
 

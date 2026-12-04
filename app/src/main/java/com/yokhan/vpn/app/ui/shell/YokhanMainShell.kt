@@ -79,10 +79,10 @@ internal fun isShellSpaceActive(serviceState: BaseService.State): Boolean {
 fun YokhanMainShell(
     selectedRoute: YokhanShellRoute,
     serviceState: BaseService.State,
-    drawerCommand: YokhanShellDrawerCommand,
+    drawerCommand: YokhanShellDrawerCommand = YokhanShellDrawerCommand(),
     onRouteSelected: (YokhanShellRoute) -> Unit,
     onActivityRouteSelected: (YokhanShellActivityRoute) -> Unit = {},
-    onDrawerOpenChanged: (Boolean) -> Unit,
+    onDrawerOpenChanged: (Boolean) -> Unit = {},
     onFragmentHostReady: (FragmentContainerView) -> Unit,
     banner: YokhanShellBanner? = null,
     onDismissBanner: () -> Unit = {},

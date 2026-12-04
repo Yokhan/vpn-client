@@ -1,12 +1,13 @@
 package com.yokhan.gates.app.ui
 
 import android.os.SystemClock
-import android.view.MenuItem
-import androidx.appcompat.widget.PopupMenu
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.lifecycleScope
+import com.yokhan.gates.app.ui.compose.YokhanActionSheetDialog
+import com.yokhan.gates.app.ui.compose.YokhanActionSheetItem
+import com.yokhan.gates.app.ui.compose.YokhanActionSheetState
 import com.yokhan.gates.app.ui.dashboard.DashboardComposeActions
 import com.yokhan.gates.app.auth.YokhanKeycloakAuth
 import com.yokhan.gates.app.ui.dashboard.DashboardComposeScreen
@@ -15,6 +16,8 @@ import com.yokhan.gates.app.ui.shell.YokhanShellActivityRoute
 import com.yokhan.gates.app.ui.shell.YokhanShellRoute
 import com.yokhan.gates.shared.domain.ConnectionStatus
 import com.yokhan.gates.shared.domain.DashboardState
+import com.yokhan.gates.shared.ui.design.yokhanPalette
+import com.yokhan.gates.shared.ui.design.yokhanTypography
 import io.nekohasekai.sagernet.GroupType
 import io.nekohasekai.sagernet.R
 import io.nekohasekai.sagernet.SagerNet
@@ -47,6 +50,7 @@ class DashboardController(
     private var latestLatencyMs: Long? = null
     private var currentGroupIsSubscription = false
     private var currentState = BaseService.State.Idle
+    private var latestErrorMessage: String? = null
     private var connectionTestRunning = false
     private var hasCompletedInitialShow = false
     private var scrollToTopSignal = 0
@@ -56,6 +60,7 @@ class DashboardController(
     private var autoLatencyJob: Job? = null
     private var connectionStartTime = 0L
     private val composeModel = mutableStateOf<DashboardComposeModel?>(null)
+    private val profileActionSheet = mutableStateOf<YokhanActionSheetState?>(null)
 
     @Composable
     fun Content() {
@@ -66,7 +71,7 @@ class DashboardController(
                 profiles = model.profiles,
                 scrollToTopSignal = model.scrollToTopSignal,
                 actions = DashboardComposeActions(
-                    onMenuClick = activity::openNavigationMenu,
+                    onMenuClick = {},
                     onToggleConnection = {
                         if (!DataStore.serviceState.canStop && latestProfileId <= 0L) {
                             activity.displayRoute(YokhanShellRoute.Configuration)
@@ -89,6 +94,12 @@ class DashboardController(
                     onCurrentConfigClick = { activity.displayRoute(YokhanShellRoute.Configuration) },
                 ),
             )
+            YokhanActionSheetDialog(
+                state = profileActionSheet.value,
+                colors = yokhanPalette(spaceActive = model.state.shouldAnimateSpace),
+                typography = yokhanTypography(),
+                onDismiss = { profileActionSheet.value = null },
+            )
         }
     }
 
@@ -110,6 +121,7 @@ class DashboardController(
         connectionTestJob = null
         autoLatencyJob = null
         connectionTestRunning = false
+        profileActionSheet.value = null
         composeModel.value = null
     }
 
@@ -143,12 +155,23 @@ class DashboardController(
     fun updateConnectionState(
         state: BaseService.State,
         serviceConnectedAtElapsedMs: Long = 0L,
+        errorMessage: String? = null,
+        clearError: Boolean = false,
     ) {
         currentState = state
+        when {
+            clearError || state == BaseService.State.Connecting || state == BaseService.State.Connected -> {
+                latestErrorMessage = null
+            }
+            !errorMessage.isNullOrBlank() -> {
+                latestErrorMessage = errorMessage.trim()
+            }
+        }
         if (!state.connected) {
             latestTxRate = 0L
             latestRxRate = 0L
             latestLatencyMs = null
+            lastAutoProbeLatencyMs = null
             connectionTestRunning = false
             connectionTestJob?.cancel()
             autoLatencyJob?.cancel()
@@ -191,15 +214,20 @@ class DashboardController(
                 }
                 if (elapsed > 0) {
                     latestLatencyMs = elapsed.toLong()
+                    lastAutoProbeElapsedMs = SystemClock.elapsedRealtime()
+                    lastAutoProbeProfileId = latestProfileId
+                    lastAutoProbeLatencyMs = elapsed.toLong()
                     activity.showDashboardMessage(
                         activity.getString(R.string.connection_test_available, elapsed),
                     )
                 } else {
                     latestLatencyMs = null
+                    lastAutoProbeLatencyMs = null
                     activity.showDashboardMessage(R.string.connection_test_fail)
                 }
             } catch (e: Exception) {
                 latestLatencyMs = null
+                lastAutoProbeLatencyMs = null
                 activity.showDashboardMessage(
                     activity.getString(R.string.connection_test_error, e.readableMessage),
                 )
@@ -214,6 +242,20 @@ class DashboardController(
     private fun scheduleAutoLatencyProbeIfNeeded() {
         if (latestLatencyMs != null) return
         if (connectionTestJob?.isActive == true || autoLatencyJob?.isActive == true) return
+        val now = SystemClock.elapsedRealtime()
+        if (
+            lastAutoProbeProfileId == latestProfileId &&
+            lastAutoProbeElapsedMs > 0L &&
+            now - lastAutoProbeElapsedMs < AUTO_PROBE_THROTTLE_MS
+        ) {
+            lastAutoProbeLatencyMs?.let { cached ->
+                latestLatencyMs = cached
+                renderDashboard(buildDashboardState())
+            }
+            return
+        }
+        lastAutoProbeElapsedMs = now
+        lastAutoProbeProfileId = latestProfileId
         autoLatencyJob = activity.lifecycleScope.launch {
             delay(500L)
             if (!isActive || currentState != BaseService.State.Connected || latestLatencyMs != null) return@launch
@@ -222,6 +264,7 @@ class DashboardController(
             }.getOrNull()
             if (elapsed != null && elapsed > 0 && currentState == BaseService.State.Connected) {
                 latestLatencyMs = elapsed.toLong()
+                lastAutoProbeLatencyMs = elapsed.toLong()
                 renderDashboard(buildDashboardState())
             }
         }
@@ -256,6 +299,9 @@ class DashboardController(
         latestProfileId = profile.id
         latestProfile = profile
         latestLatencyMs = null
+        latestErrorMessage = null
+        lastAutoProbeElapsedMs = 0L
+        lastAutoProbeLatencyMs = null
         latestProfileItems = latestProfiles.toDashboardComposeProfileItems(latestProfileId)
         renderDashboard(buildDashboardState())
         activity.updateDashboardProtocol(profile.displayType())
@@ -291,45 +337,66 @@ class DashboardController(
 
     private fun showProfileMenuById(profileId: Long) {
         val profile = latestProfiles.firstOrNull { it.id == profileId } ?: return
-        val popup = PopupMenu(activity, activity.window.decorView)
-        popup.menuInflater.inflate(R.menu.profile_share_menu, popup.menu)
-
-        if (!profile.haveStandardLink()) {
-            popup.menu.findItem(R.id.action_group_qr).subMenu?.removeItem(R.id.action_standard_qr)
-            popup.menu.findItem(R.id.action_group_clipboard).subMenu?.removeItem(
-                R.id.action_standard_clipboard,
-            )
+        val name = profile.displayName().orEmpty()
+        val items = buildList {
+            if (profile.haveStandardLink()) {
+                add(
+                    YokhanActionSheetItem(
+                        title = "${activity.getString(R.string.standard)} QR",
+                        onClick = { runProfileMenuAction { showProfileQr(profile.toStdLink(), name) } },
+                    ),
+                )
+                add(
+                    YokhanActionSheetItem(
+                        title = "${activity.getString(R.string.standard)} — ${activity.getString(R.string.action_export_clipboard)}",
+                        onClick = { runProfileMenuAction { exportProfile(profile.toStdLink()) } },
+                    ),
+                )
+            }
+            if (profile.haveLink()) {
+                add(
+                    YokhanActionSheetItem(
+                        title = "Ссылка GATES (QR)",
+                        onClick = {
+                            runProfileMenuAction {
+                                showProfileQr(profile.requireBean().toUniversalLink(), name)
+                            }
+                        },
+                    ),
+                )
+                add(
+                    YokhanActionSheetItem(
+                        title = "Ссылка GATES — ${activity.getString(R.string.action_export_clipboard)}",
+                        onClick = {
+                            runProfileMenuAction {
+                                exportProfile(profile.requireBean().toUniversalLink())
+                            }
+                        },
+                    ),
+                )
+            }
+            if (profile.nekoBean == null) {
+                add(
+                    YokhanActionSheetItem(
+                        title = "${activity.getString(R.string.menu_configuration)} — ${activity.getString(R.string.action_export_clipboard)}",
+                        onClick = { runProfileMenuAction { exportProfile(profile.exportConfig().first) } },
+                    ),
+                )
+            }
         }
-        if (!profile.haveLink()) {
-            popup.menu.removeItem(R.id.action_group_qr)
-            popup.menu.removeItem(R.id.action_group_clipboard)
+        if (items.isEmpty()) {
+            activity.showDashboardMessage(R.string.action_export_err)
+            return
         }
-        if (profile.nekoBean != null) {
-            popup.menu.removeItem(R.id.action_group_configuration)
-        } else {
-            popup.menu.findItem(R.id.action_group_configuration).subMenu?.removeItem(
-                R.id.action_config_export_file,
-            )
-        }
-
-        popup.setOnMenuItemClickListener { item -> handleProfileMenuItem(profile, item) }
-        popup.show()
+        profileActionSheet.value = YokhanActionSheetState(
+            title = name.ifBlank { activity.getString(R.string.profile_actions_title) },
+            items = items,
+        )
     }
 
-    private fun handleProfileMenuItem(profile: ProxyEntity, item: MenuItem): Boolean {
-        return try {
-            val name = profile.displayName() ?: ""
-            when (item.itemId) {
-                R.id.action_standard_qr -> showProfileQr(profile.toStdLink(), name)
-                R.id.action_standard_clipboard -> exportProfile(profile.toStdLink())
-                R.id.action_universal_qr -> showProfileQr(profile.requireBean().toUniversalLink(), name)
-                R.id.action_universal_clipboard -> exportProfile(profile.requireBean().toUniversalLink())
-                R.id.action_config_export_clipboard -> exportProfile(profile.exportConfig().first)
-            }
-            true
-        } catch (e: Exception) {
-            activity.showDashboardMessage(e.readableMessage)
-            true
+    private fun runProfileMenuAction(action: () -> Unit) {
+        runCatching(action).onFailure { error ->
+            activity.showDashboardMessage(error.readableMessage)
         }
     }
 
@@ -376,7 +443,21 @@ class DashboardController(
             connectedForMillis = connectedForMillis,
             nowMillis = SystemClock.elapsedRealtime(),
             connectionTestRunning = connectionTestRunning,
+            errorMessage = latestErrorMessage,
         )
+    }
+
+    companion object {
+        private const val AUTO_PROBE_THROTTLE_MS = 30_000L
+
+        @Volatile
+        private var lastAutoProbeElapsedMs: Long = 0L
+
+        @Volatile
+        private var lastAutoProbeProfileId: Long = 0L
+
+        @Volatile
+        private var lastAutoProbeLatencyMs: Long? = null
     }
 
     private data class DashboardSummary(

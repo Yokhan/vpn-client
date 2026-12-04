@@ -1,4 +1,4 @@
-﻿package com.yokhan.gates.app.ui
+package com.yokhan.gates.app.ui
 
 import android.os.Bundle
 import android.provider.OpenableColumns
@@ -65,7 +65,7 @@ class AssetsActivity : ThemedActivity() {
             .substringAfterLast('/')
             .substringAfter(':')
 
-        if (!fileName.endsWith(".db")) {
+        if (!fileName.endsWith(".db", ignoreCase = true)) {
             alert(getString(R.string.route_not_asset, fileName)).show()
             return@registerForActivityResult
         }
@@ -114,7 +114,7 @@ class AssetsActivity : ThemedActivity() {
             title = stringResource(R.string.route_assets),
             systemLabel = stringResource(R.string.dashboard_system_label),
             spaceActive = DataStore.serviceState.isSpaceActive(),
-            onMenuClick = ::finish,
+            onBack = ::finish,
         ) { colors, typography ->
             item(key = "asset-actions") {
                 YokhanRouteCard(
@@ -246,12 +246,12 @@ class AssetsActivity : ThemedActivity() {
         val versionFile = File(file.parentFile, "${file.nameWithoutExtension}.version.txt")
         return if (file.isFile) {
             if (versionFile.isFile) {
-                runCatching { versionFile.readText().trim() }.getOrElse { "<unknown>" }
+                runCatching { versionFile.readText().trim() }.getOrElse { "Неизвестно" }
             } else {
-                "Unknown-" + DateFormat.getDateFormat(app).format(Date(file.lastModified()))
+                "Неизвестно-" + DateFormat.getDateFormat(app).format(Date(file.lastModified()))
             }
         } else {
-            "<unknown>"
+            "Неизвестно"
         }
     }
 

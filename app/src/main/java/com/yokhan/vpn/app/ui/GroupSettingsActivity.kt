@@ -1,4 +1,4 @@
-﻿package com.yokhan.gates.app.ui
+package com.yokhan.gates.app.ui
 
 import android.app.Activity
 import android.content.DialogInterface
@@ -78,7 +78,7 @@ class GroupSettingsActivity : ThemedActivity() {
     }
 
     private fun ProxyGroup.serializeFromCache() {
-        name = DataStore.groupName.takeIf { it.isNotBlank() } ?: "My group"
+        name = DataStore.groupName.takeIf { it.isNotBlank() } ?: "Моя группа"
         type = DataStore.groupType
         order = DataStore.groupOrder
         isSelector = DataStore.groupIsSelector
@@ -353,7 +353,7 @@ class GroupSettingsActivity : ThemedActivity() {
                                 validation = if (autoUpdate && (delay == null || delay < 15)) {
                                     YokhanFormValidation(
                                         state = YokhanFormValidationState.Error,
-                                        message = "Minimum value is 15 minutes",
+                                        message = "Минимальное значение: 15 минут",
                                     )
                                 } else {
                                     YokhanFormValidation()
@@ -419,6 +419,7 @@ class GroupSettingsActivity : ThemedActivity() {
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         menuInflater.inflate(R.menu.profile_config_menu, menu)
+        menu.findItem(R.id.action_apply)?.isVisible = false
         return true
     }
 

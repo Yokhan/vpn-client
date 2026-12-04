@@ -84,7 +84,6 @@ class RouteFragment : YokhanComposeRouteFragment(), ProfileManager.RuleListener 
             title = stringResource(R.string.menu_route),
             systemLabel = stringResource(R.string.system_route_label, "04"),
             spaceActive = spaceActive,
-            onMenuClick = { (activity as? MainActivity)?.openNavigationMenu() },
         ) { colors, typography ->
             item(key = "app-split-routing") {
                 YokhanRouteCard(
@@ -394,16 +393,31 @@ class RouteFragment : YokhanComposeRouteFragment(), ProfileManager.RuleListener 
 
     private fun moveRule(from: Int, to: Int) {
         val rules = uiState.value.rules
-        if (from !in rules.indices || to !in rules.indices) return
-        val source = rules[from].copy()
-        val target = rules[to].copy()
-        val sourceOrder = source.userOrder
-        source.userOrder = target.userOrder
-        target.userOrder = sourceOrder
+        if (from !in rules.indices || to !in rules.indices || from == to) return
+        val reordered = rules.map { it.copy() }.toMutableList()
+        val moved = reordered.removeAt(from)
+        reordered.add(to, moved)
+
+        val needsReindex = reordered.map { it.userOrder }.distinct().size != reordered.size ||
+            rules[from].userOrder == rules[to].userOrder
+        val updates = if (needsReindex) {
+            reordered.mapIndexed { idx, rule ->
+                rule.apply { userOrder = (idx + 1).toLong() }
+            }
+        } else {
+            val source = rules[from].copy()
+            val target = rules[to].copy()
+            val sourceOrder = source.userOrder
+            source.userOrder = target.userOrder
+            target.userOrder = sourceOrder
+            listOf(source, target)
+        }
         runOnDefaultDispatcher {
-            SagerDatabase.rulesDao.updateRules(listOf(source, target))
+            SagerDatabase.rulesDao.updateRules(updates)
             reloadRules()
-            onMainDispatcher { needReload() }
+            onMainDispatcher {
+                if (isAdded) needReload()
+            }
         }
     }
 

@@ -118,7 +118,6 @@ class SettingsFragment : YokhanComposeRouteFragment(),
             title = stringResource(R.string.settings),
             systemLabel = stringResource(R.string.system_route_label, "05"),
             spaceActive = spaceActive,
-            onMenuClick = { (activity as? MainActivity)?.openNavigationMenu() },
         ) { colors, typography ->
             YokhanRouteCard(
                 title = stringResource(R.string.settings_service_mode_card_title),

@@ -212,7 +212,6 @@ class ToolsFragment : YokhanComposeRouteFragment() {
             title = stringResource(R.string.menu_tools),
             systemLabel = stringResource(R.string.system_route_label, "06"),
             spaceActive = spaceActive,
-            onMenuClick = { (activity as? MainActivity)?.openNavigationMenu() },
         ) { colors, typography ->
             YokhanButtonGrid(
                 actions = listOf(YokhanRouteAction(
@@ -545,26 +544,41 @@ class ToolsFragment : YokhanComposeRouteFragment() {
     }
 
     private fun shareDiagnosticsContent() {
-        val cacheFile = File(
-            requireContext().cacheDir.apply { mkdirs() },
-            diagnosticsFileName(),
-        )
-        cacheFile.writeText(diagnosticsContent)
-        startActivity(
-            Intent.createChooser(
-                Intent(Intent.ACTION_SEND).setType("application/json")
-                    .setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    .putExtra(
-                        Intent.EXTRA_STREAM,
-                        FileProvider.getUriForFile(
-                            requireContext(),
-                            BuildConfig.APPLICATION_ID + ".cache",
-                            cacheFile,
+        val payload = diagnosticsContent
+        if (payload.isBlank()) return
+        val appContext = context?.applicationContext ?: return
+        val fileName = diagnosticsFileName()
+        viewLifecycleOwner.lifecycleScope.launch {
+            val cacheFile = runCatching {
+                withContext(Dispatchers.IO) {
+                    File(appContext.cacheDir.apply { mkdirs() }, fileName).apply {
+                        writeText(payload)
+                    }
+                }
+            }.getOrElse { error ->
+                Logs.w(error)
+                if (isAdded && context != null) {
+                    snackbar(error.readableMessage).show()
+                }
+                return@launch
+            }
+            if (!isAdded || context == null) return@launch
+            startActivity(
+                Intent.createChooser(
+                    Intent(Intent.ACTION_SEND).setType("application/json")
+                        .setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        .putExtra(
+                            Intent.EXTRA_STREAM,
+                            FileProvider.getUriForFile(
+                                requireContext(),
+                                BuildConfig.APPLICATION_ID + ".cache",
+                                cacheFile,
+                            ),
                         ),
-                    ),
-                getString(R.string.abc_shareactionprovider_share_with),
-            ),
-        )
+                    getString(R.string.abc_shareactionprovider_share_with),
+                ),
+            )
+        }
     }
 
     private fun diagnosticsFileName(): String {
@@ -683,8 +697,9 @@ class ToolsFragment : YokhanComposeRouteFragment() {
             .substringAfterLast('/')
             .substringAfter(':')
 
-        if (!fileName.endsWith(".json")) {
+        if (!fileName.endsWith(".json", ignoreCase = true)) {
             onMainDispatcher {
+                if (!isAdded || context == null) return@onMainDispatcher
                 snackbar(getString(R.string.backup_not_file, fileName)).show()
             }
             return

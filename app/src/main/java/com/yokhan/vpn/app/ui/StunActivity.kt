@@ -1,4 +1,4 @@
-﻿package com.yokhan.gates.app.ui
+package com.yokhan.gates.app.ui
 
 import android.os.Bundle
 import androidx.activity.compose.setContent
@@ -65,7 +65,7 @@ class StunActivity : ThemedActivity() {
             title = stringResource(R.string.stun_test),
             systemLabel = stringResource(R.string.dashboard_system_label),
             spaceActive = DataStore.serviceState.isSpaceActive(),
-            onMenuClick = ::finish,
+            onBack = ::finish,
         ) { colors, typography ->
             YokhanRouteCard(
                 title = stringResource(R.string.nat_stun_server_hint),
@@ -193,15 +193,11 @@ class StunActivity : ThemedActivity() {
             } catch (e: Exception) {
                 onMainDispatcher {
                     loading.value = false
+                    if (isFinishing || isDestroyed) return@onMainDispatcher
                     MaterialAlertDialogBuilder(this@StunActivity)
                         .setTitle(R.string.error_title)
                         .setMessage(e.readableMessage)
-                        .setPositiveButton(android.R.string.ok) { _, _ ->
-                            finish()
-                        }
-                        .setOnCancelListener {
-                            finish()
-                        }
+                        .setPositiveButton(android.R.string.ok, null)
                         .runCatching { show() }
                 }
                 return@runOnDefaultDispatcher

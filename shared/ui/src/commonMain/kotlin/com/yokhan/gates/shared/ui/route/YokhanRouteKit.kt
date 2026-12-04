@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -45,6 +47,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -69,7 +73,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.yokhan.gates.shared.ui.design.YokhanGreen
 import com.yokhan.gates.shared.ui.design.YokhanLayout
 import com.yokhan.gates.shared.ui.design.YokhanMotion
 import com.yokhan.gates.shared.ui.design.YokhanPalette
@@ -103,6 +106,7 @@ fun YokhanRouteFrame(
     subtitle: String = "",
     fullWidthContent: Boolean = false,
     companionContent: (@Composable ColumnScope.(YokhanPalette, YokhanTypography) -> Unit)? = null,
+    statusActive: Boolean = true,
     content: @Composable ColumnScope.(YokhanPalette, YokhanTypography) -> Unit,
 ) {
     val colors = yokhanPalette(spaceActive = spaceActive)
@@ -130,11 +134,13 @@ fun YokhanRouteFrame(
                 .fillMaxSize()
                 .windowInsetsPadding(
                     WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
-                ),
+                )
+                .imePadding(),
             contentAlignment = Alignment.TopCenter,
         ) {
             val useCompanion = companionContent != null && maxWidth >= YokhanLayout.DesktopContentCompanionBreakpoint
             val expandFullWidth = fullWidthContent && maxWidth >= YokhanLayout.DesktopContentCompanionBreakpoint
+            val contentMaxWidth = if (expandFullWidth) YokhanLayout.DesktopTotalMaxWidth else YokhanLayout.ReadableMaxWidth
             val topBarMaxWidth = if (useCompanion || expandFullWidth) YokhanLayout.DesktopTotalMaxWidth else YokhanLayout.ReadableMaxWidth
 
             Column(
@@ -150,6 +156,7 @@ fun YokhanRouteFrame(
                     onMenuClick = onMenuClick,
                     onBack = onBack,
                     showMenu = showMenu,
+                    statusActive = statusActive,
                     maxWidth = topBarMaxWidth,
                 )
                 if (useCompanion) {
@@ -189,17 +196,17 @@ fun YokhanRouteFrame(
                         }
                     }
                 } else {
-                    Box(
+                    Column(
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxWidth(),
-                        contentAlignment = Alignment.TopCenter,
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .widthIn(max = YokhanLayout.ReadableMaxWidth)
-                                .verticalScroll(rememberScrollState())
+                                .widthIn(max = contentMaxWidth)
                                 .padding(horizontal = YokhanSpacing.ScreenHorizontal)
                                 .padding(
                                     top = YokhanSpacing.ScreenTop,
@@ -229,6 +236,7 @@ fun YokhanRouteLazyFrame(
     subtitle: String = "",
     fullWidthContent: Boolean = false,
     companionContent: (@Composable ColumnScope.(YokhanPalette, YokhanTypography) -> Unit)? = null,
+    statusActive: Boolean = true,
     content: LazyListScope.(YokhanPalette, YokhanTypography) -> Unit,
 ) {
     val colors = yokhanPalette(spaceActive = spaceActive)
@@ -256,11 +264,13 @@ fun YokhanRouteLazyFrame(
                 .fillMaxSize()
                 .windowInsetsPadding(
                     WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
-                ),
+                )
+                .imePadding(),
             contentAlignment = Alignment.TopCenter,
         ) {
             val useCompanion = companionContent != null && maxWidth >= YokhanLayout.DesktopContentCompanionBreakpoint
             val expandFullWidth = fullWidthContent && maxWidth >= YokhanLayout.DesktopContentCompanionBreakpoint
+            val contentMaxWidth = if (expandFullWidth) YokhanLayout.DesktopTotalMaxWidth else YokhanLayout.ReadableMaxWidth
             val topBarMaxWidth = if (useCompanion || expandFullWidth) YokhanLayout.DesktopTotalMaxWidth else YokhanLayout.ReadableMaxWidth
 
             Column(
@@ -276,6 +286,7 @@ fun YokhanRouteLazyFrame(
                     onMenuClick = onMenuClick,
                     onBack = onBack,
                     showMenu = showMenu,
+                    statusActive = statusActive,
                     maxWidth = topBarMaxWidth,
                 )
                 if (useCompanion) {
@@ -314,26 +325,22 @@ fun YokhanRouteLazyFrame(
                         }
                     }
                 } else {
-                    Box(
+                    val sideMargin = ((this@BoxWithConstraints.maxWidth - contentMaxWidth) / 2).coerceAtLeast(0.dp)
+                    val horizontalPadding = sideMargin + YokhanSpacing.ScreenHorizontal
+                    LazyColumn(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth(),
-                        contentAlignment = Alignment.TopCenter,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(YokhanSpacing.SectionGap),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            start = horizontalPadding,
+                            top = YokhanSpacing.ScreenTop,
+                            end = horizontalPadding,
+                            bottom = bottomScrollPadding,
+                        ),
                     ) {
-                        LazyColumn(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .widthIn(max = if (expandFullWidth) YokhanLayout.DesktopTotalMaxWidth else YokhanLayout.ReadableMaxWidth),
-                            verticalArrangement = Arrangement.spacedBy(YokhanSpacing.SectionGap),
-                            contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                                start = YokhanSpacing.ScreenHorizontal,
-                                top = YokhanSpacing.ScreenTop,
-                                end = YokhanSpacing.ScreenHorizontal,
-                                bottom = bottomScrollPadding,
-                            ),
-                        ) {
-                            content(colors, typography)
-                        }
+                        content(colors, typography)
                     }
                 }
             }
@@ -349,6 +356,10 @@ fun YokhanRouteSurface(
     onMenuClick: () -> Unit = {},
     modifier: Modifier = Modifier,
     showMenu: Boolean = false,
+    onBack: (() -> Unit)? = null,
+    subtitle: String? = null,
+    scrollable: Boolean = false,
+    statusActive: Boolean = true,
     content: @Composable ColumnScope.(YokhanPalette, YokhanTypography) -> Unit,
 ) {
     val colors = yokhanPalette(spaceActive = spaceActive)
@@ -371,18 +382,34 @@ fun YokhanRouteSurface(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .safeDrawingPadding(),
+                .safeDrawingPadding()
+                .imePadding(),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             YokhanRouteTopBar(
                 title = title,
+                subtitle = subtitle.orEmpty(),
                 systemLabel = systemLabel,
                 colors = colors,
                 typography = typography,
                 onMenuClick = onMenuClick,
+                onBack = onBack,
                 showMenu = showMenu,
+                statusActive = statusActive,
             )
-            content(colors, typography)
+            if (scrollable) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    content(colors, typography)
+                }
+            } else {
+                content(colors, typography)
+            }
         }
     }
 }
@@ -595,7 +622,9 @@ fun YokhanStatPair(
     modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .height(IntrinsicSize.Min),
         horizontalArrangement = Arrangement.spacedBy(YokhanSpacing.InlineGap),
     ) {
         Column(Modifier.weight(1f)) {
@@ -605,7 +634,7 @@ fun YokhanStatPair(
         Box(
             modifier = Modifier
                 .width(YokhanStroke.Thin)
-                .height(42.dp)
+                .fillMaxHeight()
                 .background(colors.divider),
         )
         Column(Modifier.weight(1f)) {
@@ -778,12 +807,15 @@ fun YokhanToggleRow(
     typography: YokhanTypography,
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .heightIn(min = YokhanSpacing.ControlMinHeight)
+            .alpha(if (enabled) 1f else 0.42f)
             .clip(RoundedCornerShape(YokhanRadius.Panel))
-            .clickable { onCheckedChange(!checked) }
+            .clickable(enabled = enabled, role = Role.Switch) { onCheckedChange(!checked) }
             .padding(vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(YokhanSpacing.ControlHorizontal),
@@ -804,23 +836,42 @@ fun YokhanCheckboxRow(
     typography: YokhanTypography,
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .heightIn(min = YokhanSpacing.ControlMinHeight)
+            .alpha(if (enabled) 1f else 0.42f)
             .clip(RoundedCornerShape(YokhanRadius.Panel))
-            .clickable { onCheckedChange(!checked) }
+            .clickable(enabled = enabled, role = Role.Checkbox) { onCheckedChange(!checked) }
             .padding(vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(YokhanSpacing.InlineGap),
     ) {
         Box(
             modifier = Modifier
-                .size(18.dp)
+                .size(20.dp)
                 .clip(RoundedCornerShape(YokhanRadius.Small))
-                .border(YokhanStroke.Thin, colors.border, RoundedCornerShape(YokhanRadius.Small))
-                .background(if (checked) colors.accent.copy(alpha = 0.9f) else Color.Transparent),
-        )
+                .border(
+                    YokhanStroke.Thin,
+                    if (checked) colors.accent else colors.border,
+                    RoundedCornerShape(YokhanRadius.Small),
+                )
+                .background(if (checked) colors.accent else Color.Transparent),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (checked) {
+                Text(
+                    text = "\u2713",
+                    color = colors.onAccent,
+                    fontFamily = typography.mono,
+                    fontSize = 12.sp,
+                    lineHeight = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
         YokhanMonoValue(title, colors, typography, sizeSp = 13, modifier = Modifier.weight(1f))
     }
 }
@@ -917,7 +968,7 @@ fun YokhanStatusPill(
         YokhanRouteStatusDot(
             active = active,
             colors = colors,
-            activeColor = YokhanGreen,
+            activeColor = colors.success,
         )
         Text(
             text = text,
@@ -926,6 +977,7 @@ fun YokhanStatusPill(
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -942,6 +994,7 @@ private fun YokhanRouteTopBar(
     showMenu: Boolean = false,
     backContentDescription: String = "Назад",
     maxWidth: Dp = YokhanLayout.ReadableMaxWidth,
+    statusActive: Boolean = true,
 ) {
     Row(
         modifier = Modifier
@@ -998,7 +1051,7 @@ private fun YokhanRouteTopBar(
                 maxLines = 1,
             )
             YokhanRouteStatusDot(
-                active = true,
+                active = statusActive,
                 colors = colors,
                 size = 6.dp,
             )
@@ -1010,14 +1063,16 @@ private fun YokhanRouteTopBar(
 private fun YokhanMenuGlyph(
     colors: YokhanPalette,
     onClick: () -> Unit,
+    contentDescription: String = "Меню",
 ) {
     Box(
         modifier = Modifier
-            .size(width = 36.dp, height = 34.dp)
+            .size(YokhanSpacing.ControlMinHeight)
             .testTag("route.menu")
             .clip(RoundedCornerShape(YokhanRadius.Small))
+            .semantics { this.contentDescription = contentDescription }
             .clickable(role = Role.Button, onClick = onClick),
-        contentAlignment = Alignment.CenterStart,
+        contentAlignment = Alignment.Center,
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
             repeat(3) {

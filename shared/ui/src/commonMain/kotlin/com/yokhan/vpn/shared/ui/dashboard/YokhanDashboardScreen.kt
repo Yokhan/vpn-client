@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -70,6 +71,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -666,6 +670,16 @@ private fun OrbScene(
         label = "flame-scale",
     )
 
+    val orbStatusDisplay = resolveTelemetryStatusDisplay(connectionStatus, labels)
+    val orbActionDescription = when (connectionStatus) {
+        ConnectionStatus.Connected -> "Отключить VPN"
+        ConnectionStatus.Connecting -> labels.connecting
+        ConnectionStatus.Disconnecting -> labels.disconnecting
+        ConnectionStatus.Disconnected,
+        ConnectionStatus.Error,
+        -> labels.connectAction
+    }
+
     Box(
         modifier = Modifier
             .size(192.dp)
@@ -673,6 +687,10 @@ private fun OrbScene(
                 clip = false
                 scaleX = pressScale
                 scaleY = pressScale
+            }
+            .semantics {
+                contentDescription = orbActionDescription
+                stateDescription = orbStatusDisplay.text
             }
             .clickable(
                 interactionSource = interactionSource,
@@ -978,18 +996,26 @@ private fun ProfilesCard(
                 modifier = Modifier.weight(1f),
             )
             if (visibility.showAddProfile) {
-                Text(
-                    text = labels.add,
-                    color = colors.accent.copy(alpha = if (visibility.addProfileEnabled) 1f else 0.55f),
-                    fontFamily = typography.mono,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clickable(
-                        enabled = visibility.addProfileEnabled,
-                        role = Role.Button,
-                        onClick = actions.onAddProfile,
-                    ),
-                )
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = YokhanSpacing.ControlMinHeight)
+                        .clip(RoundedCornerShape(YokhanRadius.Small))
+                        .clickable(
+                            enabled = visibility.addProfileEnabled,
+                            role = Role.Button,
+                            onClick = actions.onAddProfile,
+                        )
+                        .padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = labels.add,
+                        color = colors.accent.copy(alpha = if (visibility.addProfileEnabled) 1f else 0.55f),
+                        fontFamily = typography.mono,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
             }
         }
         if (profiles.isEmpty()) {
@@ -1125,26 +1151,36 @@ private fun ProfileRow(
                 )
             }
             if (visibility.showProfileActions) {
-                Text(
-                    text = ICON_EDIT,
-                    color = colors.secondary,
-                    fontSize = 20.sp,
+                Box(
                     modifier = Modifier
+                        .sizeIn(minWidth = YokhanSpacing.ControlMinHeight, minHeight = YokhanSpacing.ControlMinHeight)
                         .clip(RoundedCornerShape(YokhanRadius.Small))
+                        .semantics { contentDescription = "Редактировать профиль" }
                         .clickable(role = Role.Button) { actions.onEditProfile(item.id) }
-                        .testTag("dashboard.profile.edit.${item.id}")
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                )
-                Text(
-                    text = ICON_MORE,
-                    color = colors.secondary,
-                    fontSize = 22.sp,
+                        .testTag("dashboard.profile.edit.${item.id}"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = ICON_EDIT,
+                        color = colors.secondary,
+                        fontSize = 20.sp,
+                    )
+                }
+                Box(
                     modifier = Modifier
+                        .sizeIn(minWidth = YokhanSpacing.ControlMinHeight, minHeight = YokhanSpacing.ControlMinHeight)
                         .clip(RoundedCornerShape(YokhanRadius.Small))
+                        .semantics { contentDescription = "Меню профиля" }
                         .clickable(role = Role.Button) { actions.onOpenProfileMenu(item.id) }
-                        .testTag("dashboard.profile.more.${item.id}")
-                        .padding(start = 6.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                )
+                        .testTag("dashboard.profile.more.${item.id}"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = ICON_MORE,
+                        color = colors.secondary,
+                        fontSize = 22.sp,
+                    )
+                }
             }
         }
     }

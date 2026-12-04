@@ -1,9 +1,11 @@
 package com.yokhan.gates.windows
 
+import com.yokhan.gates.shared.domain.VpnProtocol
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class WindowsProfileRoutesTest {
     @Test fun routeListComesFromTheImportedProfileNotTheLegacyCatalog() {
@@ -24,5 +26,34 @@ class WindowsProfileRoutesTest {
         assertEquals(emptyList(), windowsProfileRoutes("invalid"))
         assertEquals(emptyList(), windowsProfileRoutes("{}"))
         assertEquals(emptyList(), windowsProfileRoutes("""{"outbounds":[{"type":"vless","tag":"nl-tcp","server":"test.example","server_port":0}]}"""))
+    }
+
+    @Test fun activeRouteTitleCoversNlTcpSeHy2AndKnownRoutes() {
+        assertEquals("FINLAND VLESS (R1)", activeRouteTitle("nl-tcp"))
+        assertEquals("SE STOCKHOLM (HY2)", activeRouteTitle("se-hy2"))
+        assertEquals("HY2 (HYSTERIA2)", activeRouteTitle("hy2"))
+        assertEquals("NAIVE (HTTPS)", activeRouteTitle("naive"))
+        assertEquals("BRIDGE (VLESS)", activeRouteTitle("bridge"))
+        assertEquals("RELAY (VLESS)", activeRouteTitle("relay"))
+        assertEquals("XHTTP (XRAY)", activeRouteTitle("xhttp"))
+        assertEquals("CUSTOM-NODE", activeRouteTitle("custom-node"))
+    }
+
+    @Test fun routeProtocolAndLabelsCoverVlessHy2AndNaive() {
+        assertEquals(VpnProtocol.Vless, windowsRouteProtocol("xhttp"))
+        assertEquals(VpnProtocol.Vless, windowsRouteProtocol("bridge"))
+        assertEquals(VpnProtocol.Vless, windowsRouteProtocol("relay"))
+        assertEquals(VpnProtocol.Vless, windowsRouteProtocol("nl-tcp"))
+        assertEquals(VpnProtocol.Unknown, windowsRouteProtocol("hy2"))
+        assertEquals(VpnProtocol.Unknown, windowsRouteProtocol("se-hy2"))
+        assertEquals(VpnProtocol.Unknown, windowsRouteProtocol("naive"))
+
+        assertEquals("XHTTP", windowsRouteProtocolLabel("xhttp"))
+        assertEquals("VLESS", windowsRouteProtocolLabel("nl-tcp"))
+        assertEquals("HYSTERIA2", windowsRouteProtocolLabel("hy2"))
+        assertEquals("HYSTERIA2", windowsRouteProtocolLabel("se-hy2"))
+        assertEquals("HTTPS", windowsRouteProtocolLabel("naive"))
+        assertEquals("AUTO", windowsRouteProtocolLabel("auto"))
+        assertTrue(windowsRouteProtocolLabel("hy2").isNotBlank())
     }
 }

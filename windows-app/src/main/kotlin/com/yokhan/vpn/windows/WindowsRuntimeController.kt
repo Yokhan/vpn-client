@@ -1143,8 +1143,13 @@ class WindowsRuntimeController(
             .mapNotNull { process ->
                 val command = process.info().command().orElse("")
                 if (!command.endsWith(".exe", ignoreCase = true)) return@mapNotNull null
+                val normalizedLower = command.replace('/', '\\').lowercase()
+                if ("\\windows\\system32\\" in normalizedLower || "\\windows\\syswow64\\" in normalizedLower) {
+                    return@mapNotNull null
+                }
                 val file = File(command)
                 val name = file.name.takeIf { it.endsWith(".exe", ignoreCase = true) } ?: return@mapNotNull null
+                if (isWindowsUninstallerOrHelperExe(name)) return@mapNotNull null
                 WindowsProcessCandidate(
                     pid = process.pid(),
                     name = name,
@@ -4244,6 +4249,7 @@ class WindowsRuntimeController(
             0,
             buildString {
                 appendLine("Support bundle: ${bundleFile.absolutePath}")
+                appendLine("Archive: ${supportDir.name}\\${bundleFile.name}")
                 appendLine("Included: ${entries.keys.joinToString(", ")}")
                 append("Route probe exit=${routeProbeResult.exitCode}; test exit=${testResult.exitCode}")
             },
@@ -5531,16 +5537,11 @@ class WindowsRuntimeController(
     }
 
     private fun notifySystemProxyChanged() {
-        val memberDefinition = "[DllImport(\"wininet.dll\", SetLastError=true)] " +
-            "public static extern bool InternetSetOption(System.IntPtr hInternet, int dwOption, " +
-            "System.IntPtr lpBuffer, int dwBufferLength);"
-        powershell(
-            "Add-Type -Namespace Gates -Name WinInetNotify -MemberDefinition ${psSingleQuoted(memberDefinition)} " +
-                "-ErrorAction SilentlyContinue; " +
-                "[Gates.WinInetNotify]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0) | Out-Null; " +
-                "[Gates.WinInetNotify]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0) | Out-Null",
-            timeoutSeconds = 10,
-        )
+        val wininet = WinInetProxyApi.INSTANCE ?: return
+        runCatching {
+            wininet.InternetSetOptionW(null, WinInetProxyApi.INTERNET_OPTION_SETTINGS_CHANGED, null, 0)
+            wininet.InternetSetOptionW(null, WinInetProxyApi.INTERNET_OPTION_REFRESH, null, 0)
+        }
     }
 
     private fun powershell(script: String, timeoutSeconds: Int): RuntimeCommandResult =
@@ -5732,13 +5733,28 @@ class WindowsRuntimeController(
             .directory(directory)
             .redirectErrorStream(true)
             .start()
+        val outputRef = AtomicReference("")
+        val readerThread = Thread(
+            {
+                val text = runCatching {
+                    process.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }.trim()
+                }.getOrDefault("")
+                outputRef.set(text)
+            },
+            "gates-proc-reader",
+        ).apply {
+            isDaemon = true
+            start()
+        }
         val finished = process.waitFor(timeoutSeconds.toLong(), TimeUnit.SECONDS)
         if (!finished) {
             process.destroyForcibly()
+            runCatching { process.inputStream.close() }
+            runCatching { readerThread.join(1_000) }
             return RuntimeCommandResult(124, "Timed out: ${args.joinToString(" ")}")
         }
-        val output = process.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }.trim()
-        return RuntimeCommandResult(process.exitValue(), output)
+        runCatching { readerThread.join(5_000) }
+        return RuntimeCommandResult(process.exitValue(), outputRef.get())
     }
 
     private fun managedProcess(): ProcessHandle? {
@@ -5972,11 +5988,8 @@ class WindowsRuntimeController(
         val envDir = System.getenv("YOKHAN_SING_BOX_DIR")
             ?.takeIf { it.isNotBlank() }
             ?.let { File(it) }
-        val candidates = mutableListOf<File>()
-        if (envDir != null) candidates += File(envDir, name)
-        val userHome = File(System.getProperty("user.home"))
-        candidates += File(userHome, "Documents/YokhanIndependentVPN/.tmp/sing-box/sing-box-1.13.12-windows-amd64/$name")
-        return candidates.firstOrNull { it.isFile }
+            ?: return null
+        return File(envDir, name).takeIf { it.isFile }
     }
 
     private fun singBox(): File {
@@ -6014,4 +6027,26 @@ internal fun isWindowsStartupApprovedEnabled(hexValue: String): Boolean {
 private fun defaultSelfLauncher(): String? {
     val command = ProcessHandle.current().info().command().orElse("")
     return command.takeIf { it.isNotBlank() && File(it).isFile }
+}
+
+private interface WinInetProxyApi : com.sun.jna.win32.StdCallLibrary {
+    fun InternetSetOptionW(
+        hInternet: com.sun.jna.Pointer?,
+        dwOption: Int,
+        lpBuffer: com.sun.jna.Pointer?,
+        dwBufferLength: Int,
+    ): Boolean
+
+    companion object {
+        const val INTERNET_OPTION_REFRESH = 37
+        const val INTERNET_OPTION_SETTINGS_CHANGED = 39
+
+        val INSTANCE: WinInetProxyApi? by lazy {
+            if (!System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)) {
+                null
+            } else {
+                runCatching { com.sun.jna.Native.load("wininet", WinInetProxyApi::class.java) }.getOrNull()
+            }
+        }
+    }
 }

@@ -43,7 +43,8 @@ internal object WindowsInstalledAppsScanner {
             if (!file.isFile) return
             val lowerPath = clean.lowercase()
             if (lowerPath.startsWith("c:\\windows\\") ||
-                lowerPath.contains("\\windowsapps\\") && !file.exists()
+                "\\windows\\system32\\" in lowerPath ||
+                "\\windows\\syswow64\\" in lowerPath
             ) {
                 return
             }
@@ -117,8 +118,8 @@ internal object WindowsInstalledAppsScanner {
             Triple(WinReg.HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", WinNT.KEY_WOW64_32KEY),
             Triple(WinReg.HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", 0),
         )
-        var count = 0
         for ((hkey, basePath, wowFlag) in roots) {
+            var hiveCount = 0
             val sam = WinNT.KEY_READ or wowFlag
             val subKeys = runCatching {
                 if (Advapi32Util.registryKeyExists(hkey, basePath, sam)) {
@@ -129,7 +130,7 @@ internal object WindowsInstalledAppsScanner {
             }.getOrDefault(emptyArray())
 
             for (subKey in subKeys) {
-                if (count >= 280) break
+                if (hiveCount >= 200) break
                 val keyPath = "$basePath\\$subKey"
                 val displayName = readRegString(hkey, keyPath, "DisplayName", sam)
                 if (displayName.isBlank()) continue
@@ -138,7 +139,7 @@ internal object WindowsInstalledAppsScanner {
                 val exeFromIcon = iconRaw.substringBeforeLast(',').trim().trim('"')
                 if (exeFromIcon.endsWith(".exe", ignoreCase = true) && File(exeFromIcon).isFile) {
                     register(displayName, exeFromIcon, publisher, "registry")
-                    count += 1
+                    hiveCount += 1
                     continue
                 }
                 val installDir = readRegString(hkey, keyPath, "InstallLocation", sam).trim('"')
@@ -150,7 +151,7 @@ internal object WindowsInstalledAppsScanner {
                             ?.maxByOrNull { it.length() }
                         if (candidateExe != null) {
                             register(displayName, candidateExe.absolutePath, publisher, "registry")
-                            count += 1
+                            hiveCount += 1
                         }
                     }
                 }
@@ -177,13 +178,28 @@ internal object WindowsInstalledAppsScanner {
                 .directory(dir)
                 .redirectErrorStream(true)
                 .start()
+            val outputRef = java.util.concurrent.atomic.AtomicReference("")
+            val readerThread = Thread(
+                {
+                    val text = runCatching {
+                        process.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }.trim()
+                    }.getOrDefault("")
+                    outputRef.set(text)
+                },
+                "gates-scan-proc-reader",
+            ).apply {
+                isDaemon = true
+                start()
+            }
             val finished = process.waitFor(timeoutSeconds.toLong(), TimeUnit.SECONDS)
             if (!finished) {
                 process.destroyForcibly()
+                runCatching { process.inputStream.close() }
+                runCatching { readerThread.join(1_000) }
                 RuntimeCommandResult(124, "timeout")
             } else {
-                val out = process.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }.trim()
-                RuntimeCommandResult(process.exitValue(), out)
+                runCatching { readerThread.join(5_000) }
+                RuntimeCommandResult(process.exitValue(), outputRef.get())
             }
         }.getOrElse { RuntimeCommandResult(1, it.message.orEmpty()) }
     }

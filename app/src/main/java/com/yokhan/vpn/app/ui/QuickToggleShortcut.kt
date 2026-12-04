@@ -1,4 +1,4 @@
-﻿/*******************************************************************************
+/*******************************************************************************
  *                                                                             *
  *  Copyright (C) 2017 by Max Lv <max.c.lv@gmail.com>                          *
  *  Copyright (C) 2017 by Mygod Studio <contact-shadowsocks-android@mygod.be>  *
@@ -56,7 +56,7 @@ class QuickToggleShortcut : Activity(), SagerConnection.Callback {
                         .setIcon(
                             IconCompat.createWithResource(
                                 this,
-                                R.drawable.ic_qu_shadowsocks_launcher,
+                                R.mipmap.ic_gates_launcher,
                             ),
                         )
                         .setShortLabel(getString(R.string.quick_toggle))

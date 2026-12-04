@@ -77,13 +77,24 @@ class GroupFragment : YokhanComposeRouteFragment(), GroupManager.Listener {
 
     private val uiState = mutableStateOf(GroupUiState())
     private val actionSheetState = mutableStateOf<YokhanActionSheetState?>(null)
-    private lateinit var selectedGroup: ProxyGroup
+    private var selectedGroupId: Long = 0L
 
     private val exportProfiles =
         registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { data ->
-            if (data == null || !::selectedGroup.isInitialized) return@registerForActivityResult
-            exportGroupProfilesToFile(selectedGroup, data)
+            val groupId = selectedGroupId
+            if (data == null || groupId <= 0L) return@registerForActivityResult
+            exportGroupProfilesToFile(groupId, data)
         }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        selectedGroupId = savedInstanceState?.getLong(STATE_SELECTED_GROUP_ID, 0L) ?: 0L
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putLong(STATE_SELECTED_GROUP_ID, selectedGroupId)
+        super.onSaveInstanceState(outState)
+    }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
@@ -108,7 +119,6 @@ class GroupFragment : YokhanComposeRouteFragment(), GroupManager.Listener {
             title = stringResource(R.string.menu_group),
             systemLabel = stringResource(R.string.system_route_label, "03"),
             spaceActive = spaceActive,
-            onMenuClick = { (activity as? MainActivity)?.openNavigationMenu() },
         ) { colors, typography ->
             item(key = "group-actions") {
                 val hasSubscriptions = state.rows.any { it.group.type == GroupType.SUBSCRIPTION }
@@ -432,9 +442,14 @@ class GroupFragment : YokhanComposeRouteFragment(), GroupManager.Listener {
                 if (count == 0L) {
                     app.getString(R.string.group_status_empty_subscription)
                 } else {
-                    val updatedAt = SimpleDateFormat("M - d", Locale.getDefault())
-                        .format(group.subscription!!.lastUpdated * 1000L)
-                    app.getString(R.string.group_status_proxies_subscription, count, updatedAt)
+                    val lastUpdated = subscription?.lastUpdated?.toLong() ?: 0L
+                    if (lastUpdated > 0L) {
+                        val updatedAt = SimpleDateFormat("M - d", Locale.getDefault())
+                            .format(lastUpdated * 1000L)
+                        app.getString(R.string.group_status_proxies_subscription, count, updatedAt)
+                    } else {
+                        app.getString(R.string.group_status_proxies, count)
+                    }
                 }
             }
             else -> {
@@ -571,20 +586,33 @@ class GroupFragment : YokhanComposeRouteFragment(), GroupManager.Listener {
 
     private fun moveGroup(from: Int, to: Int) {
         val rows = uiState.value.rows
-        if (from !in rows.indices || to !in rows.indices) return
-        val source = rows[from].group.copy()
-        val target = rows[to].group.copy()
-        if (source.ungrouped || target.ungrouped) return
+        if (from !in rows.indices || to !in rows.indices || from == to) return
+        if (rows[from].group.ungrouped || rows[to].group.ungrouped) return
 
-        val sourceOrder = source.userOrder
-        source.userOrder = target.userOrder
-        target.userOrder = sourceOrder
+        val reordered = rows.map { it.group.copy() }.toMutableList()
+        val moved = reordered.removeAt(from)
+        reordered.add(to, moved)
+
+        val needsReindex = reordered.map { it.userOrder }.distinct().size != reordered.size ||
+            rows[from].group.userOrder == rows[to].group.userOrder
+        val updates = if (needsReindex) {
+            reordered.mapIndexed { idx, group ->
+                group.apply { userOrder = (idx + 1).toLong() }
+            }
+        } else {
+            val source = rows[from].group.copy()
+            val target = rows[to].group.copy()
+            val sourceOrder = source.userOrder
+            source.userOrder = target.userOrder
+            target.userOrder = sourceOrder
+            listOf(source, target)
+        }
 
         runOnDefaultDispatcher {
-            SagerDatabase.groupDao.updateGroup(source)
-            SagerDatabase.groupDao.updateGroup(target)
-            GroupManager.postUpdate(source)
-            GroupManager.postUpdate(target)
+            updates.forEach { group ->
+                SagerDatabase.groupDao.updateGroup(group)
+                GroupManager.postUpdate(group)
+            }
             reloadGroups()
         }
     }
@@ -613,25 +641,27 @@ class GroupFragment : YokhanComposeRouteFragment(), GroupManager.Listener {
     }
 
     private fun exportProfilesToFile(group: ProxyGroup) {
-        selectedGroup = group
+        selectedGroupId = group.id
         startFilesForResult(exportProfiles, "profiles_${group.displayName()}.txt")
     }
 
-    private fun exportGroupProfilesToFile(group: ProxyGroup, data: Uri) {
-        val resolver = requireActivity().contentResolver
+    private fun exportGroupProfilesToFile(groupId: Long, data: Uri) {
+        val resolver = context?.applicationContext?.contentResolver ?: return
         runOnDefaultDispatcher {
-            val profiles = SagerDatabase.proxyDao.getByGroup(group.id)
+            val profiles = SagerDatabase.proxyDao.getByGroup(groupId)
             val links = profiles.joinToString("\n") { it.toStdLink(compact = true) }
             try {
                 resolver.openOutputStream(data)!!
                     .bufferedWriter()
                     .use { it.write(links) }
                 onMainDispatcher {
+                    if (!isAdded || context == null) return@onMainDispatcher
                     snackbar(getString(R.string.action_export_msg)).show()
                 }
             } catch (e: Exception) {
                 Logs.w(e)
                 onMainDispatcher {
+                    if (!isAdded || context == null) return@onMainDispatcher
                     snackbar(e.readableMessage).show()
                 }
             }
@@ -671,4 +701,8 @@ class GroupFragment : YokhanComposeRouteFragment(), GroupManager.Listener {
         val updating: Boolean,
         val progressFraction: Float?,
     )
+
+    private companion object {
+        const val STATE_SELECTED_GROUP_ID = "group_export_selected_id"
+    }
 }
