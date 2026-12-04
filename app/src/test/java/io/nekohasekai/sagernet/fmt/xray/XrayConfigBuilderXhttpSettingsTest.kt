@@ -38,7 +38,11 @@ class XrayConfigBuilderXhttpSettingsTest {
         val xmux = xhttpSettings
             .getAsJsonObject("extra")
             .getAsJsonObject("xmux")
-        assertEquals("4", xmux.get("maxConnections").asString)
-        assertEquals(30, xmux.get("hKeepAlivePeriod").asInt)
+        assertEquals("0", xmux.get("maxConcurrency").asString)
+        assertEquals("1", xmux.get("maxConnections").asString)
+        assertEquals(0, xmux.get("cMaxReuseTimes").asInt)
+        assertEquals("600-900", xmux.get("hMaxRequestTimes").asString)
+        assertEquals("1800-3000", xmux.get("hMaxReusableSecs").asString)
+        assertEquals(10, xmux.get("hKeepAlivePeriod").asInt)
     }
 }

@@ -96,7 +96,7 @@ class ConnectivityMonitor(
             val after = snapshot()
             if (after?.sessionId == before.sessionId && after.runtimeAlive) {
                 recordObservation(observation(after, systemResult, proxyResult))
-                selfHealSessionId = evaluateTunnelSelfHealLocked(after.sessionId, systemResult)
+                selfHealSessionId = evaluateTunnelSelfHealLocked(after.sessionId, systemResult, proxyResult)
             }
         }
         if (selfHealSessionId != null) {
@@ -112,29 +112,32 @@ class ConnectivityMonitor(
         }
     }
 
-    private fun evaluateTunnelSelfHealLocked(sessionId: String, systemResult: ConnectivityProbe): String? {
+    private fun evaluateTunnelSelfHealLocked(
+        sessionId: String,
+        systemResult: ConnectivityProbe,
+        proxyResult: ConnectivityProbe,
+    ): String? {
         if (onUnhealthyTunnel == null || unhealthyFailureThreshold <= 0) return null
         if (trackedHealthSessionId != sessionId) {
             trackedHealthSessionId = sessionId
             consecutiveSystemFailures = 0
         }
-        when (systemResult.outcome) {
-            ProbeOutcome.SUCCESS -> {
-                consecutiveSystemFailures = 0
-                return null
-            }
-            ProbeOutcome.FAILURE -> {
-                consecutiveSystemFailures += 1
-                if (consecutiveSystemFailures < unhealthyFailureThreshold) return null
-                val now = monotonicMillis()
-                val lastHeal = lastSelfHealMonotonicMillis
-                if (lastHeal != null && now - lastHeal < unhealthyRestartCooldownMillis) return null
-                lastSelfHealMonotonicMillis = now
-                consecutiveSystemFailures = 0
-                return sessionId
-            }
-            ProbeOutcome.UNAVAILABLE -> return null
+        val anyPathFailed = systemResult.outcome == ProbeOutcome.FAILURE ||
+            proxyResult.outcome == ProbeOutcome.FAILURE
+        if (anyPathFailed) {
+            consecutiveSystemFailures += 1
+            if (consecutiveSystemFailures < unhealthyFailureThreshold) return null
+            val now = monotonicMillis()
+            val lastHeal = lastSelfHealMonotonicMillis
+            if (lastHeal != null && now - lastHeal < unhealthyRestartCooldownMillis) return null
+            lastSelfHealMonotonicMillis = now
+            consecutiveSystemFailures = 0
+            return sessionId
         }
+        if (systemResult.outcome == ProbeOutcome.SUCCESS) {
+            consecutiveSystemFailures = 0
+        }
+        return null
     }
 
     private fun observation(
@@ -160,7 +163,7 @@ class ConnectivityMonitor(
 }
 
 private const val DEFAULT_UNHEALTHY_FAILURE_THRESHOLD = 2
-private const val DEFAULT_UNHEALTHY_RESTART_COOLDOWN_MILLIS = 120_000L
+private const val DEFAULT_UNHEALTHY_RESTART_COOLDOWN_MILLIS = 60_000L
 
 private fun diagnosticClock(): () -> Long {
     val origin = System.nanoTime()

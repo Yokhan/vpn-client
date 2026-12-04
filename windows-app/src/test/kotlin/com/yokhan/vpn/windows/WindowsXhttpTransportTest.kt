@@ -46,13 +46,19 @@ class WindowsXhttpTransportTest {
         val stream = xray.getAsJsonArray("outbounds").first().asJsonObject.getAsJsonObject("streamSettings")
         assertEquals("xhttp", stream.get("network").asString)
         assertEquals("reality", stream.get("security").asString)
-        assertEquals(
-            "4",
-            stream.getAsJsonObject("xhttpSettings").getAsJsonObject("extra").getAsJsonObject("xmux").get("maxConnections").asString,
-        )
+        val xmux = stream.getAsJsonObject("xhttpSettings").getAsJsonObject("extra").getAsJsonObject("xmux")
+        assertEquals("0", xmux.get("maxConcurrency").asString)
+        assertEquals("1", xmux.get("maxConnections").asString)
+        assertEquals(0, xmux.get("cMaxReuseTimes").asInt)
+        assertEquals("600-900", xmux.get("hMaxRequestTimes").asString)
+        assertEquals("1800-3000", xmux.get("hMaxReusableSecs").asString)
+        assertEquals(10, xmux.get("hKeepAlivePeriod").asInt)
         assertEquals("203.0.113.10", xray.getAsJsonArray("outbounds").first().asJsonObject
             .getAsJsonObject("settings").getAsJsonArray("vnext").first().asJsonObject.get("address").asString)
-        assertEquals("Wi-Fi", stream.getAsJsonObject("sockopt").get("interface").asString)
+        val sockopt = stream.getAsJsonObject("sockopt")
+        assertEquals("Wi-Fi", sockopt.get("interface").asString)
+        assertEquals(15, sockopt.get("tcpKeepAliveIdle").asInt)
+        assertEquals(5, sockopt.get("tcpKeepAliveInterval").asInt)
         assertFalse(xray.toString().contains("192.0.2.10"))
     }
 

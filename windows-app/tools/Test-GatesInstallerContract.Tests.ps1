@@ -35,9 +35,11 @@ Describe 'GATES installer service launcher contract' {
         $wxs | Should Match 'StopGatesRuntime'
         $wxs | Should Match 'StartGatesRuntime'
         $wxs | Should Match 'IncludeMaximum="yes"'
-        $wxs | Should Match 'InstallExecute After="StopGatesRuntime"'
-        $wxs | Should Match 'RemoveExistingProducts After="InstallExecute"'
-        ($wxs.IndexOf('RemoveExistingProducts After="InstallExecute"') -lt $wxs.IndexOf('Custom Action="SetStartGatesRuntime"')) | Should Be $true
+        $wxs | Should Match 'RemoveExistingProducts After="InstallInitialize"'
+        $wxs | Should Match 'CleanupGatesOnUninstall'
+        $wxs | Should Match 'InstallExecute After="CleanupGatesOnUninstall"'
+        ($wxs.IndexOf('RemoveExistingProducts After="InstallInitialize"') -lt $wxs.IndexOf('InstallExecute After="CleanupGatesOnUninstall"')) | Should Be $true
+        ($wxs.IndexOf('InstallExecute After="CleanupGatesOnUninstall"') -lt $wxs.IndexOf('Custom Action="SetStartGatesRuntime"')) | Should Be $true
     }
 
     It 'repairs the MSI, removes conflicting GATES MSIs, and verifies the complete app image' {

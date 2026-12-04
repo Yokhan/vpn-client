@@ -34,8 +34,8 @@ fun runGatesServiceProcess(args: Array<String>): Int {
     return try {
         runService()
         0
-    } catch (_: Exception) {
-        System.err.println("GATES Runtime service failed to start")
+    } catch (failure: Exception) {
+        System.err.println("GATES Runtime service failed to start (${failure.javaClass.simpleName})")
         1
     }
 }

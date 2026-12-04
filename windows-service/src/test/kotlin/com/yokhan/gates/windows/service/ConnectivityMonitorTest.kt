@@ -282,4 +282,27 @@ class ConnectivityMonitorTest {
         monitor.sample()
         assertEquals(listOf(session, session), healedSessions)
     }
+
+    @Test
+    fun triggersSelfHealWhenProxyPathFailsEvenIfSystemProbeSucceeds() {
+        var nowMono = 20_000L
+        val healedSessions = mutableListOf<String>()
+        val monitor = ConnectivityMonitor(
+            snapshot = { TunnelDiagnosticSnapshot(session, true, config) },
+            runner = { target, port ->
+                if (port == null) ConnectivityProbe(ProbeOutcome.SUCCESS, target, httpStatus = 204)
+                else ConnectivityProbe(ProbeOutcome.FAILURE, target, curlExit = 28)
+            },
+            history = ConnectivityHistory(Files.createTempDirectory("gates-proxy-self-heal")),
+            monotonicMillis = { nowMono },
+            onUnhealthyTunnel = { healedSessions += it },
+            unhealthyFailureThreshold = 2,
+            unhealthyRestartCooldownMillis = 60_000L,
+        )
+
+        monitor.sample()
+        assertEquals(emptyList(), healedSessions)
+        monitor.sample()
+        assertEquals(listOf(session), healedSessions)
+    }
 }

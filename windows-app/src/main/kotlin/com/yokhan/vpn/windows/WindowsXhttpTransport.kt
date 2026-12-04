@@ -246,14 +246,22 @@ internal fun buildWindowsXrayConfig(
             val extra = transport.getAsJsonObject("extra")?.deepCopy() ?: JsonObject()
             if (!extra.has("xmux")) {
                 extra.add("xmux", JsonObject().apply {
-                    addProperty("maxConnections", "4")
-                    addProperty("hKeepAlivePeriod", 30)
+                    addProperty("maxConcurrency", "0")
+                    addProperty("maxConnections", "1")
+                    addProperty("cMaxReuseTimes", 0)
+                    addProperty("hMaxRequestTimes", "600-900")
+                    addProperty("hMaxReusableSecs", "1800-3000")
+                    addProperty("hKeepAlivePeriod", 10)
                 })
             }
             add("extra", extra)
         })
         if (bind?.interfaceName?.isNotBlank() == true) {
-            add("sockopt", JsonObject().apply { addProperty("interface", bind.interfaceName) })
+            add("sockopt", JsonObject().apply {
+                addProperty("interface", bind.interfaceName)
+                addProperty("tcpKeepAliveIdle", 15)
+                addProperty("tcpKeepAliveInterval", 5)
+            })
         }
     }
     val settings = JsonObject().apply {

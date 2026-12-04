@@ -146,8 +146,12 @@ object XrayConfigBuilder {
             "mode" to spec.mode,
             "extra" to linkedMapOf<String, Any?>(
                 "xmux" to linkedMapOf<String, Any?>(
-                    "maxConnections" to "4",
-                    "hKeepAlivePeriod" to 30,
+                    "maxConcurrency" to "0",
+                    "maxConnections" to "1",
+                    "cMaxReuseTimes" to 0,
+                    "hMaxRequestTimes" to "600-900",
+                    "hMaxReusableSecs" to "1800-3000",
+                    "hKeepAlivePeriod" to 10,
                 ),
             ),
         )

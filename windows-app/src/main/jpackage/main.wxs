@@ -176,12 +176,12 @@
 
       <Custom Action="SetCloseGatesTrayUi" Before="CloseGatesTrayUi" />
       <Custom Action="CloseGatesTrayUi" Before="InstallValidate" />
-      <Custom Action="SetStopGatesRuntime" After="InstallInitialize" />
+      <RemoveExistingProducts After="InstallInitialize" />
+      <Custom Action="SetStopGatesRuntime" After="RemoveExistingProducts" />
       <Custom Action="StopGatesRuntime" After="SetStopGatesRuntime" />
       <Custom Action="SetCleanupGatesOnUninstall" After="StopGatesRuntime">REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="CleanupGatesOnUninstall" After="SetCleanupGatesOnUninstall">REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE</Custom>
       <InstallExecute After="CleanupGatesOnUninstall" />
-      <RemoveExistingProducts After="InstallExecute" />
       <Custom Action="SetStartGatesRuntime" After="PublishProduct">NOT (REMOVE=&quot;ALL&quot;)</Custom>
       <Custom Action="StartGatesRuntime" After="SetStartGatesRuntime">NOT (REMOVE=&quot;ALL&quot;)</Custom>
       <InstallFinalize />
