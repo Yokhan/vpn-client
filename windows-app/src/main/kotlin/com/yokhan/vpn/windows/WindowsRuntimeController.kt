@@ -2497,6 +2497,14 @@ class WindowsRuntimeController(
             }
             return startThroughRuntimeService()
         }
+        if (xhttpSpecFile.isFile) {
+            if (generatedMode != "tun" || !allowRuntimeServiceDelegation) {
+                return RuntimeCommandResult(1, "XHTTP транспорт требует GATES Runtime service.")
+            }
+            val service = startThroughRuntimeService()
+            steps += "runtime-helper-connect exit=${service.exitCode}"
+            return RuntimeCommandResult(service.exitCode, steps.joinToString("\n") + "\n" + service.output)
+        }
         if (shouldRequestTunElevation(config, generatedMode)) {
             if (allowRuntimeServiceDelegation) {
                 val service = startThroughRuntimeService()
