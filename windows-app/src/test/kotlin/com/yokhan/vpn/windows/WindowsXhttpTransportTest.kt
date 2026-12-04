@@ -186,6 +186,43 @@ class WindowsXhttpTransportTest {
     }
 
     @Test
+    fun overridesLegacyServerXmuxAndKeepsTcpKeepAliveWithoutInterfaceBind() {
+        val legacyProfile = profile().replace(
+            """"mode":"auto"}""",
+            """"mode":"auto","extra":{"xmux":{"maxConnections":"4","hKeepAlivePeriod":30}}}""",
+        )
+        val root = JsonParser.parseString(legacyProfile).asJsonObject
+        val plan = applyWindowsXhttpTransport(
+            root,
+            WindowsAppConfig(),
+            WindowsXhttpBind(interfaceName = "Wi-Fi", ipv4 = "192.0.2.10"),
+            resolve = { listOf("203.0.113.10") },
+        )!!
+        val xray = JsonParser.parseString(plan.xrayConfigJson).asJsonObject
+        val xmux = xray.getAsJsonArray("outbounds").first().asJsonObject
+            .getAsJsonObject("streamSettings")
+            .getAsJsonObject("xhttpSettings")
+            .getAsJsonObject("extra")
+            .getAsJsonObject("xmux")
+        assertEquals("0", xmux.get("maxConcurrency").asString)
+        assertEquals("1", xmux.get("maxConnections").asString)
+        assertEquals(0, xmux.get("cMaxReuseTimes").asInt)
+        assertEquals("600-900", xmux.get("hMaxRequestTimes").asString)
+        assertEquals("1800-3000", xmux.get("hMaxReusableSecs").asString)
+        assertEquals(10, xmux.get("hKeepAlivePeriod").asInt)
+
+        val outbound = JsonParser.parseString(legacyProfile).asJsonObject
+            .getAsJsonArray("outbounds").get(1).asJsonObject
+        val noBindXray = buildWindowsXrayConfig(outbound, "203.0.113.10", 2095, null)!!
+        val sockopt = noBindXray.getAsJsonArray("outbounds").first().asJsonObject
+            .getAsJsonObject("streamSettings")
+            .getAsJsonObject("sockopt")
+        assertFalse(sockopt.has("interface"))
+        assertEquals(15, sockopt.get("tcpKeepAliveIdle").asInt)
+        assertEquals(5, sockopt.get("tcpKeepAliveInterval").asInt)
+    }
+
+    @Test
     fun exposesTheXhttpRouteInTheProfileList() {
         val routes = windowsProfileRoutes(profile())
         assertEquals(listOf("xhttp"), routes.map { it.tag })

@@ -244,25 +244,25 @@ internal fun buildWindowsXrayConfig(
             addProperty("host", host)
             addProperty("mode", mode)
             val extra = transport.getAsJsonObject("extra")?.deepCopy() ?: JsonObject()
-            if (!extra.has("xmux")) {
-                extra.add("xmux", JsonObject().apply {
-                    addProperty("maxConcurrency", "0")
-                    addProperty("maxConnections", "1")
-                    addProperty("cMaxReuseTimes", 0)
-                    addProperty("hMaxRequestTimes", "600-900")
-                    addProperty("hMaxReusableSecs", "1800-3000")
-                    addProperty("hKeepAlivePeriod", 10)
-                })
-            }
+            // Always enforce hardened anti-TSPU xmux settings (matching Android XrayConfigBuilder),
+            // overriding legacy server profiles that still advertise maxConnections=4 / hKeepAlivePeriod=30.
+            extra.add("xmux", JsonObject().apply {
+                addProperty("maxConcurrency", "0")
+                addProperty("maxConnections", "1")
+                addProperty("cMaxReuseTimes", 0)
+                addProperty("hMaxRequestTimes", "600-900")
+                addProperty("hMaxReusableSecs", "1800-3000")
+                addProperty("hKeepAlivePeriod", 10)
+            })
             add("extra", extra)
         })
-        if (bind?.interfaceName?.isNotBlank() == true) {
-            add("sockopt", JsonObject().apply {
+        add("sockopt", JsonObject().apply {
+            if (bind?.interfaceName?.isNotBlank() == true) {
                 addProperty("interface", bind.interfaceName)
-                addProperty("tcpKeepAliveIdle", 15)
-                addProperty("tcpKeepAliveInterval", 5)
-            })
-        }
+            }
+            addProperty("tcpKeepAliveIdle", 15)
+            addProperty("tcpKeepAliveInterval", 5)
+        })
     }
     val settings = JsonObject().apply {
         add("vnext", JsonArray().apply {

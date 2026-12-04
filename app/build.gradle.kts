@@ -63,13 +63,13 @@ val gatesAndroidSigningEnabled = gatesAndroidKeystoreFile.isNotBlank() &&
     gatesAndroidKeyAlias.isNotBlank() &&
     gatesAndroidKeyPassword.isNotBlank()
 val pinnedAndroidXraySha256 = mapOf(
-    "arm64-v8a" to "ce8f18c44eb40cbd4563433109e0ede36c38b89c2fe71d1e583b4332ebefb622",
-    "x86_64" to "894651c1de4e2b9cb51775c13ed168e8c8148be7220d2b5db15a42362c5b3263",
+    "arm64-v8a" to "dbfe83c136ebb58635f5ad4e21d1df077473aa6fc4bfa1b7ee193516d0af8255",
+    "x86_64" to "63ba44d391e1bfd4061fad9584ed171671b5928b91128001bf4921e8cb9b46aa",
 )
 // XHTTP sidecar capability. Enabled by default when the shipped libxray.so binaries match their
 // pinned SHA-256 digests; can still be disabled explicitly with YOKHAN_XHTTP_SIDECAR_ENABLED=false.
 val yokhanXhttpSidecarEnabled = booleanProjectPropertyOrEnv("YOKHAN_XHTTP_SIDECAR_ENABLED", defaultValue = true)
-val yokhanXrayVersion = projectPropertyOrEnv("YOKHAN_XRAY_VERSION").ifBlank { "26.10.31" }
+val yokhanXrayVersion = projectPropertyOrEnv("YOKHAN_XRAY_VERSION").ifBlank { "26.11.9" }
 
 val verifyPinnedAndroidXray = tasks.register("verifyPinnedAndroidXray") {
     doLast {

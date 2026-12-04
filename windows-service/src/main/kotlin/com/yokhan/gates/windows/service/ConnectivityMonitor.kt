@@ -134,7 +134,7 @@ class ConnectivityMonitor(
             consecutiveSystemFailures = 0
             return sessionId
         }
-        if (systemResult.outcome == ProbeOutcome.SUCCESS) {
+        if (systemResult.outcome == ProbeOutcome.SUCCESS || proxyResult.outcome == ProbeOutcome.SUCCESS) {
             consecutiveSystemFailures = 0
         }
         return null

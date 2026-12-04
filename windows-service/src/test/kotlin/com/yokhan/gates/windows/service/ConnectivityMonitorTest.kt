@@ -305,4 +305,38 @@ class ConnectivityMonitorTest {
         monitor.sample()
         assertEquals(listOf(session), healedSessions)
     }
+
+    @Test
+    fun resetsConsecutiveFailuresWhenProxySucceedsAndSystemProbeIsUnavailable() {
+        var nowMono = 30_000L
+        val healedSessions = mutableListOf<String>()
+        var mode = "fail"
+        val monitor = ConnectivityMonitor(
+            snapshot = { TunnelDiagnosticSnapshot(session, true, config) },
+            runner = { target, port ->
+                when (mode) {
+                    "fail" -> ConnectivityProbe(ProbeOutcome.FAILURE, target, curlExit = 28)
+                    "proxy-ok-sys-unavail" -> if (port == null) {
+                        ConnectivityProbe(ProbeOutcome.UNAVAILABLE, target)
+                    } else {
+                        ConnectivityProbe(ProbeOutcome.SUCCESS, target, httpStatus = 204)
+                    }
+                    else -> ConnectivityProbe(ProbeOutcome.SUCCESS, target, httpStatus = 204)
+                }
+            },
+            history = ConnectivityHistory(Files.createTempDirectory("gates-reset-on-proxy-ok")),
+            monotonicMillis = { nowMono },
+            onUnhealthyTunnel = { healedSessions += it },
+            unhealthyFailureThreshold = 2,
+            unhealthyRestartCooldownMillis = 60_000L,
+        )
+
+        monitor.sample()
+        assertEquals(emptyList(), healedSessions)
+        mode = "proxy-ok-sys-unavail"
+        monitor.sample()
+        mode = "fail"
+        monitor.sample()
+        assertEquals(emptyList(), healedSessions)
+    }
 }
