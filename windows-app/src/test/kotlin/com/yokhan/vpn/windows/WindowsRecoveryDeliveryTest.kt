@@ -148,6 +148,32 @@ class WindowsRecoveryDeliveryTest {
         assertTrue(controller.readConfig().autoUploadRecoveryReports)
     }
 
+    @Test
+    fun recoveryDeliveryFallsBackToCloakWhenPrimaryEndpointFails() {
+        assertTrue(WINDOWS_RECOVERY_REPORT_URLS.contains("https://app.yokhan.xyz/gates/api/app/bug-report"))
+        assertTrue(WINDOWS_RECOVERY_REPORT_URLS.contains("https://cloak.yokhan.xyz/gates/api/app/bug-report"))
+
+        val attempted = mutableListOf<String>()
+        val delivered = sendRecoveryPayloadWithFallback(
+            payload = """{"schema":"gates-recovery-v1"}""".toByteArray(),
+            deliver = { url, _ ->
+                attempted += url
+                if (url.contains("app.yokhan.xyz")) {
+                    throw java.io.IOException("primary blocked")
+                }
+                url == "https://cloak.yokhan.xyz/gates/api/app/bug-report"
+            },
+        )
+        assertTrue(delivered)
+        assertEquals(
+            listOf(
+                "https://app.yokhan.xyz/gates/api/app/bug-report",
+                "https://cloak.yokhan.xyz/gates/api/app/bug-report",
+            ),
+            attempted,
+        )
+    }
+
     private inline fun withTempDirectory(block: (Path) -> Unit) {
         val root = Files.createTempDirectory("gates-recovery-test-")
         try {

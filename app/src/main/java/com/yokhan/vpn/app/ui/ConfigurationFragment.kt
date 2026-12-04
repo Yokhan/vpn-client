@@ -1,10 +1,12 @@
 package com.yokhan.gates.app.ui
 
+import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.text.format.Formatter
 import android.view.View
+import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
@@ -105,6 +107,8 @@ import com.yokhan.gates.app.ui.compose.YokhanComposeRouteFragment
 import com.yokhan.gates.shared.ui.route.yokhanOutlinedSurface
 import com.yokhan.gates.app.ui.profile.ConfigSettingActivity
 import com.yokhan.gates.app.ui.shell.YokhanShellActivityRoute
+import com.yokhan.gates.app.ui.shell.YokhanShellRoute
+import com.yokhan.gates.shared.ui.access.GatesAccessScreen
 import io.nekohasekai.sagernet.widget.QRCodeDialog
 import com.yokhan.gates.shared.ui.design.YokhanGreen
 import com.yokhan.gates.shared.ui.design.YokhanPalette
@@ -251,7 +255,130 @@ class ConfigurationFragment @JvmOverloads constructor(
         val state = uiState.value
         val signedIn by YokhanKeycloakAuth.sessionAvailable.collectAsState()
         val authBusy by YokhanKeycloakAuth.busy.collectAsState()
+        val awaitingBrowser by YokhanKeycloakAuth.awaitingBrowser.collectAsState()
+        val accountLabel by YokhanKeycloakAuth.accountLabel.collectAsState()
+        val accessPending by YokhanKeycloakAuth.accessPending.collectAsState()
+        val accessUnlinked by YokhanKeycloakAuth.accessUnlinked.collectAsState()
+        val authMessage by YokhanKeycloakAuth.lastErrorMessage.collectAsState()
         var toolsExpanded by remember { mutableStateOf(false) }
+        var showAccessScreen by rememberSaveable { mutableStateOf(false) }
+        var manualSubscription by rememberSaveable { mutableStateOf("") }
+        var accessBootstrapBusy by remember { mutableStateOf(false) }
+        var accessBootstrapMessage by rememberSaveable { mutableStateOf("") }
+        var accessBootstrapTick by remember { mutableIntStateOf(0) }
+        val accessScope = rememberCoroutineScope()
+
+        if (!select && showAccessScreen) {
+            BackHandler(enabled = !authBusy && !accessBootstrapBusy) {
+                showAccessScreen = false
+            }
+            val remainingMinutes = remember(accessBootstrapTick) {
+                activity?.let { YokhanBootstrapAccess.activeRemainingMinutes(it) }
+            }
+            val bootstrapRemainingText = remainingMinutes?.let { "$it мин" }.orEmpty()
+            val palette = yokhanPalette(spaceActive)
+            GatesAccessScreen(
+                signedIn = signedIn,
+                busy = authBusy || accessBootstrapBusy,
+                message = when {
+                    awaitingBrowser -> "Подтвердите вход в браузере."
+                    authBusy -> stringResource(R.string.yokhan_auth_connecting)
+                    else -> authMessage
+                },
+                manualInput = manualSubscription,
+                onManualInputChanged = { manualSubscription = it },
+                onLogin = { (activity as? MainActivity)?.startYokhanLogin() },
+                onImport = {
+                    val trimmed = manualSubscription.trim()
+                    if (trimmed.isNotBlank()) {
+                        manualSubscription = ""
+                        showAccessScreen = false
+                        importRawInput(trimmed)
+                    }
+                },
+                onCancel = {
+                    manualSubscription = ""
+                    showAccessScreen = false
+                },
+                onBugReport = {
+                    showAccessScreen = false
+                    (activity as? MainActivity)?.displayRoute(YokhanShellRoute.Tools)
+                },
+                colors = palette,
+                spaceActive = spaceActive,
+                canCancel = true,
+                onHistory = {
+                    showAccessScreen = false
+                    (activity as? MainActivity)?.displayRoute(YokhanShellRoute.Tools)
+                },
+                authorizationPending = authBusy || awaitingBrowser,
+                onCancelAuthorization = { (activity as? MainActivity)?.cancelYokhanLogin() },
+                profileReady = state.profiles.isNotEmpty(),
+                accountLabel = accountLabel,
+                accessPending = accessPending,
+                onRetryConfig = if (signedIn) {
+                    { (activity as? MainActivity)?.startYokhanLogin() }
+                } else {
+                    null
+                },
+                onRestartLogin = if (signedIn) {
+                    { (activity as? MainActivity)?.startYokhanForceLogin() }
+                } else {
+                    null
+                },
+                onSignOut = if (signedIn) {
+                    { (activity as? MainActivity)?.signOutYokhan() }
+                } else {
+                    null
+                },
+                onRequestAccess = if (signedIn && !accessPending && (accessUnlinked || state.profiles.isEmpty())) {
+                    { (activity as? MainActivity)?.requestYokhanAccess() }
+                } else {
+                    null
+                },
+                onBootstrapClaim = if (BuildConfig.YOKHAN_APP_API_BASE_URL.isNotBlank()) {
+                    { code ->
+                        val hostActivity = activity
+                        if (hostActivity != null && !accessBootstrapBusy) {
+                            accessBootstrapBusy = true
+                            accessBootstrapMessage = hostActivity.getString(R.string.wise_tree_checking)
+                            accessScope.launch {
+                                val result = YokhanBootstrapAccess.claim(
+                                    context = hostActivity.applicationContext,
+                                    code = code,
+                                    ensureEmbeddedTunnelConnected = {
+                                        (hostActivity as? MainActivity)?.ensureBootstrapTunnelConnected() ?: false
+                                    },
+                                    stopEmbeddedTunnel = {
+                                        SagerNet.stopServiceAsync()
+                                    },
+                                )
+                                accessBootstrapBusy = false
+                                accessBootstrapTick += 1
+                                result.onSuccess {
+                                    accessBootstrapMessage = ""
+                                    showAccessScreen = false
+                                    (hostActivity as? MainActivity)?.onYokhanBootstrapComplete()
+                                }.onFailure { error ->
+                                    accessBootstrapMessage = error.message
+                                        ?: hostActivity.getString(R.string.yokhan_auth_failed)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    null
+                },
+                bootstrapBusy = accessBootstrapBusy,
+                bootstrapMessage = accessBootstrapMessage,
+                bootstrapRemaining = bootstrapRemainingText,
+                suggestBootstrap = accessUnlinked ||
+                    authMessage.contains("Нет ответа", ignoreCase = true) ||
+                    authMessage.contains("не привязан", ignoreCase = true),
+            )
+            return
+        }
+
         val title = if (select && titleRes != 0) {
             stringResource(titleRes)
         } else {
@@ -277,6 +404,10 @@ class ConfigurationFragment @JvmOverloads constructor(
                     ConfigurationQuickAccessCard(
                         signedIn = signedIn,
                         authBusy = authBusy,
+                        accountLabel = accountLabel,
+                        accessPending = accessPending,
+                        accessUnlinked = accessUnlinked,
+                        onOpenAccessScreen = { showAccessScreen = true },
                         colors = colors,
                         typography = typography,
                     )
@@ -372,6 +503,10 @@ class ConfigurationFragment @JvmOverloads constructor(
     private fun ConfigurationQuickAccessCard(
         signedIn: Boolean,
         authBusy: Boolean,
+        accountLabel: String,
+        accessPending: Boolean,
+        accessUnlinked: Boolean,
+        onOpenAccessScreen: () -> Unit,
         colors: YokhanPalette,
         typography: YokhanTypography,
     ) {
@@ -386,6 +521,22 @@ class ConfigurationFragment @JvmOverloads constructor(
                 typography = typography,
                 maxLines = 2,
             )
+            if (signedIn && accountLabel.isNotBlank()) {
+                YokhanCaption(
+                    text = "Аккаунт: $accountLabel",
+                    colors = colors,
+                    typography = typography,
+                    modifier = Modifier.padding(top = YokhanSpacing.CompactGap),
+                )
+            }
+            if (accessPending) {
+                YokhanCaption(
+                    text = "Заявка на доступ отправлена и ожидает одобрения.",
+                    colors = colors,
+                    typography = typography,
+                    modifier = Modifier.padding(top = YokhanSpacing.CompactGap),
+                )
+            }
             if (YokhanKeycloakAuth.isConfigured()) {
                 YokhanRouteButton(
                     text = stringResource(
@@ -404,6 +555,32 @@ class ConfigurationFragment @JvmOverloads constructor(
                         .fillMaxWidth()
                         .padding(top = YokhanSpacing.CardTitleGap),
                 )
+                if (authBusy) {
+                    YokhanRouteButton(
+                        text = "Отменить вход",
+                        primary = false,
+                        enabled = true,
+                        colors = colors,
+                        typography = typography,
+                        onClick = { (activity as? MainActivity)?.cancelYokhanLogin() },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = YokhanSpacing.CompactGap),
+                    )
+                }
+                if (signedIn && !accessPending && accessUnlinked) {
+                    YokhanRouteButton(
+                        text = "Запросить доступ",
+                        primary = true,
+                        enabled = !authBusy,
+                        colors = colors,
+                        typography = typography,
+                        onClick = { (activity as? MainActivity)?.requestYokhanAccess() },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = YokhanSpacing.CompactGap),
+                    )
+                }
                 if (signedIn) {
                     YokhanRouteButton(
                         text = stringResource(R.string.yokhan_auth_restart_action),
@@ -428,6 +605,14 @@ class ConfigurationFragment @JvmOverloads constructor(
                             .padding(top = YokhanSpacing.CompactGap),
                     )
                 }
+                YokhanActionRow(
+                    title = "Доступ и аккаунт GATES",
+                    subtitle = "Статус доступа, заявка, выход и «Мудрое Древо»",
+                    colors = colors,
+                    typography = typography,
+                    onClick = onOpenAccessScreen,
+                    modifier = Modifier.padding(top = YokhanSpacing.CompactGap),
+                )
                 YokhanDivider(colors, Modifier.padding(vertical = 10.dp))
             }
             if (BuildConfig.YOKHAN_APP_API_BASE_URL.isNotBlank()) {
@@ -438,7 +623,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                 )
                 YokhanDivider(colors, Modifier.padding(vertical = 10.dp))
             }
-        YokhanActionRow(
+            YokhanActionRow(
                 title = stringResource(R.string.config_add_other_title),
                 subtitle = stringResource(R.string.config_add_other_subtitle),
                 colors = colors,
@@ -1296,12 +1481,31 @@ class ConfigurationFragment @JvmOverloads constructor(
             snackbar(getString(R.string.clipboard_empty)).show()
             return
         }
+        importRawInput(text)
+    }
+
+    private fun importRawInput(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isBlank()) return
         runOnDefaultDispatcher {
             try {
-                val proxies = RawUpdater.parseRaw(text)
+                val proxies = RawUpdater.parseRaw(trimmed)
                 if (proxies.isNullOrEmpty()) {
-                    onMainDispatcher {
-                        snackbar(getString(R.string.no_proxies_found_in_clipboard)).show()
+                    if (trimmed.startsWith("https://", ignoreCase = true) ||
+                        trimmed.startsWith("http://", ignoreCase = true)
+                    ) {
+                        val subscriptionUri = Uri.Builder()
+                            .scheme("sn")
+                            .authority("subscription")
+                            .appendQueryParameter("url", trimmed)
+                            .build()
+                        onMainDispatcher {
+                            (requireActivity() as MainActivity).importSubscription(subscriptionUri)
+                        }
+                    } else {
+                        onMainDispatcher {
+                            snackbar(getString(R.string.no_proxies_found_in_clipboard)).show()
+                        }
                     }
                 } else {
                     import(proxies)

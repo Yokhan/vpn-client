@@ -1,5 +1,6 @@
 package com.yokhan.gates.windows
 
+import com.google.gson.GsonBuilder
 import com.google.gson.JsonParser
 import com.google.gson.JsonArray
 import java.net.URI
@@ -101,3 +102,55 @@ internal fun windowsImportedProfileConfig(config: WindowsAppConfig, source: Stri
 
 internal fun redactedCliArguments(command: String, arguments: List<String>): List<String> =
     if (command == "import-sub" && arguments.isNotEmpty()) listOf("<redacted>") else arguments
+
+/**
+ * Merges a valid VLESS/XHTTP outbound from `/api/app/xhttp` into a `/api/app/singbox` profile
+ * when the profile does not already declare an XHTTP outbound.
+ * Returns [singboxJson] verbatim if merging is unnecessary or [xhttpJson] does not contain a valid XHTTP outbound.
+ */
+internal fun mergeWindowsXhttpProfile(singboxJson: String, xhttpJson: String): String = runCatching {
+    val singboxRoot = JsonParser.parseString(singboxJson).asJsonObject
+    if (windowsXhttpOutbound(singboxRoot) != null) return@runCatching singboxJson
+    val xhttpRoot = JsonParser.parseString(xhttpJson).asJsonObject
+    val xhttpOutbound = windowsXhttpOutbound(xhttpRoot) ?: return@runCatching singboxJson
+    val tag = xhttpOutbound.get("tag")?.asString.orEmpty()
+    val server = xhttpOutbound.get("server")?.asString.orEmpty()
+    val port = xhttpOutbound.get("server_port")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asInt ?: 0
+    val uuid = xhttpOutbound.get("uuid")?.asString.orEmpty()
+    if (tag != WINDOWS_XHTTP_ROUTE_TAG || server.isBlank() || port !in 1..65535 || uuid.isBlank()) {
+        return@runCatching singboxJson
+    }
+    val outbounds = singboxRoot.getAsJsonArray("outbounds") ?: return@runCatching singboxJson
+    if (outbounds.any { it.isJsonObject && it.asJsonObject.get("tag")?.asString == WINDOWS_XHTTP_ROUTE_TAG }) {
+        return@runCatching singboxJson
+    }
+    val rebuilt = JsonArray()
+    var inserted = false
+    outbounds.forEach { element ->
+        val obj = element.takeIf { it.isJsonObject }?.asJsonObject
+        val type = obj?.get("type")?.asString
+        if (!inserted && type in setOf("vless", "naive", "hysteria2")) {
+            rebuilt.add(xhttpOutbound.deepCopy())
+            inserted = true
+        }
+        if (obj != null && obj.get("tag")?.asString == "auto" && type in setOf("selector", "urltest")) {
+            val autoCopy = obj.deepCopy()
+            val candidates = autoCopy.getAsJsonArray("outbounds")
+            if (candidates != null && candidates.none { it.isJsonPrimitive && it.asString == WINDOWS_XHTTP_ROUTE_TAG }) {
+                val updatedCandidates = JsonArray().apply {
+                    add(WINDOWS_XHTTP_ROUTE_TAG)
+                    candidates.forEach { add(it) }
+                }
+                autoCopy.add("outbounds", updatedCandidates)
+            }
+            rebuilt.add(autoCopy)
+        } else {
+            rebuilt.add(element)
+        }
+    }
+    if (!inserted) {
+        rebuilt.add(xhttpOutbound.deepCopy())
+    }
+    singboxRoot.add("outbounds", rebuilt)
+    GsonBuilder().disableHtmlEscaping().create().toJson(singboxRoot)
+}.getOrDefault(singboxJson)

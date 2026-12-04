@@ -518,6 +518,7 @@ private fun WindowsApp(
     var sessionState by remember { mutableStateOf(WindowsSessionState(false, false, false, "")) }
     var manualSubscription by remember { mutableStateOf("") }
     var authJob by remember { mutableStateOf<Job?>(null) }
+    var authCancelling by remember { mutableStateOf(false) }
     var accessFailure by remember { mutableStateOf<WindowsAccessFailure?>(null) }
     var accessPending by remember { mutableStateOf(false) }
     var bootstrapMessage by remember { mutableStateOf("") }
@@ -540,10 +541,16 @@ private fun WindowsApp(
             val cfg = withContext(Dispatchers.IO) { runCatching { controller.readConfig() }.getOrNull() }
             if (cfg != null && cfg.profileSource == "bootstrap" && cfg.bootstrapExpiresAtEpochMillis in 1..System.currentTimeMillis()) {
                 runCatching { withContext(Dispatchers.IO) { controller.run("stop") } }
+                val updatedSession = withContext(Dispatchers.IO) {
+                    runCatching { controller.sessionState() }.getOrNull()
+                }
                 connectionStatus = ConnectionStatus.Disconnected
+                tunnelStartedAtMillis = null
                 bootstrapExpiresAt = 0L
+                sessionState = updatedSession ?: sessionState.copy(hasImportedConfig = false, ready = false)
                 bootstrapMessage = "Время разового доступа Древа истекло. Войдите в аккаунт или подключите подписку."
                 lastMessage = bootstrapMessage
+                lastMessageIsError = true
             }
         }
     }
@@ -1383,11 +1390,12 @@ private fun WindowsApp(
 
     fun applyAccessOutcome(command: String, result: RuntimeCommandResult) {
         lastMessage = windowsUiResultMessage(command, result)
-        if (command == WINDOWS_ACCESS_RESTART_COMMAND || command == WINDOWS_ACCESS_RETRY_COMMAND ||
-            command == WINDOWS_ACCESS_REQUEST_COMMAND
+        lastMessageIsError = result.exitCode != 0
+        if (command == WINDOWS_ACCESS_RESTART_COMMAND || command == WINDOWS_ACCESS_QR_COMMAND ||
+            command == WINDOWS_ACCESS_RETRY_COMMAND || command == WINDOWS_ACCESS_REQUEST_COMMAND
         ) {
             accessFailure = result.accessFailure
-            accessPending = result.accessPending || result.accessFailure?.code == WindowsAccessCode.ACCESS_PENDING
+            accessPending = result.accessPending || result.accessFailure?.code?.isPendingState() == true
         }
     }
 
@@ -1396,11 +1404,14 @@ private fun WindowsApp(
             lastMessage = "Операция недоступна в тестовом режиме."
             return
         }
+        if (busy || authCancelling || authJob?.isActive == true) return
         authJob = scope.launch {
-            if (busy) return@launch
             runWindowsUiAction(
                 setBusy = { busy = it },
-                onFailure = { lastMessage = it },
+                onFailure = {
+                    lastMessage = it
+                    lastMessageIsError = true
+                },
             ) {
                 val currentSession = withContext(Dispatchers.IO) { controller.sessionState() }
                 val command = windowsAccessCommand(currentSession.signedIn, forceLogin)
@@ -1409,6 +1420,7 @@ private fun WindowsApp(
                 } else {
                     "Получаю личную конфигурацию."
                 }
+                lastMessageIsError = false
                 val result = withContext(Dispatchers.IO) { controller.run(command) }
                 val snapshot = loadWindowsUiSnapshot(
                     readConfig = controller::readConfig,
@@ -1429,18 +1441,58 @@ private fun WindowsApp(
         }
     }
 
+    fun launchQrLogin() {
+        if (qa != null && !qa.realAccess) {
+            lastMessage = "Операция недоступна в тестовом режиме."
+            return
+        }
+        if (busy || authCancelling || authJob?.isActive == true) return
+        authJob = scope.launch {
+            runWindowsUiAction(
+                setBusy = { busy = it },
+                onFailure = {
+                    lastMessage = it
+                    lastMessageIsError = true
+                },
+            ) {
+                lastMessage = "Подготавливаю QR-код для входа."
+                lastMessageIsError = false
+                val result = withContext(Dispatchers.IO) { controller.run(WINDOWS_ACCESS_QR_COMMAND) }
+                val snapshot = loadWindowsUiSnapshot(
+                    readConfig = controller::readConfig,
+                    readSession = controller::sessionState,
+                    readAppRouting = controller::appRoutingState,
+                    readRoutes = controller::availableRoutes,
+                )
+                sessionState = snapshot.session
+                applyConfigSnapshot(snapshot.config)
+                if (snapshot.config.bootstrapExpiresAtEpochMillis == 0L) bootstrapMessage = ""
+                availableRoutes = snapshot.routes
+                appRoutingState = snapshot.appRouting
+                applyAccessOutcome(WINDOWS_ACCESS_QR_COMMAND, result)
+                if (result.exitCode == 0 && sessionState.ready) {
+                    routeStack = routeStack.resetToDashboard()
+                }
+            }
+        }
+    }
+
     fun launchRequestAccess() {
         if (qa != null && !qa.realAccess) {
             lastMessage = "Операция недоступна в тестовом режиме."
             return
         }
+        if (busy || authCancelling || authJob?.isActive == true) return
         authJob = scope.launch {
-            if (busy) return@launch
             runWindowsUiAction(
                 setBusy = { busy = it },
-                onFailure = { lastMessage = it },
+                onFailure = {
+                    lastMessage = it
+                    lastMessageIsError = true
+                },
             ) {
                 lastMessage = "Отправляю заявку на доступ."
+                lastMessageIsError = false
                 val result = withContext(Dispatchers.IO) { controller.run(WINDOWS_ACCESS_REQUEST_COMMAND) }
                 val snapshot = loadWindowsUiSnapshot(
                     readConfig = controller::readConfig,
@@ -1463,13 +1515,13 @@ private fun WindowsApp(
             lastMessage = "Операция недоступна в тестовом режиме."
             return
         }
-        if (busy || code.isBlank()) return
+        if (busy || authCancelling || authJob?.isActive == true || code.isBlank()) return
         authJob = scope.launch {
-            if (busy) return@launch
             runWindowsUiAction(
                 setBusy = { busy = it },
                 onFailure = {
                     lastMessage = it
+                    lastMessageIsError = true
                     bootstrapMessage = it
                 },
             ) {
@@ -1495,6 +1547,7 @@ private fun WindowsApp(
                     accessFailure = null
                     accessPending = false
                     lastMessage = result.output
+                    lastMessageIsError = false
                     val live = withContext(Dispatchers.IO) { runCatching { controller.queryLiveRuntimeStatus() }.getOrNull() }
                     if (live != null) {
                         protectionState = live.protectionState
@@ -1513,13 +1566,16 @@ private fun WindowsApp(
             lastMessage = "Операция недоступна в тестовом режиме."
             return
         }
-        if (busy || manualSubscription.isBlank()) return
+        if (busy || authCancelling || manualSubscription.isBlank()) return
         val input = manualSubscription
         scope.launch {
             if (busy || input.isBlank()) return@launch
             runWindowsUiAction(
                 setBusy = { busy = it },
-                onFailure = { lastMessage = it },
+                onFailure = {
+                    lastMessage = it
+                    lastMessageIsError = true
+                },
             ) {
                 val result = withContext(Dispatchers.IO) { controller.run("import-sub", input) }
                 val snapshot = loadWindowsUiSnapshot(
@@ -1534,6 +1590,7 @@ private fun WindowsApp(
                 availableRoutes = snapshot.routes
                 appRoutingState = snapshot.appRouting
                 lastMessage = windowsUiResultMessage("import-sub", result)
+                lastMessageIsError = result.exitCode != 0
                 if (result.exitCode == 0) {
                     manualSubscription = ""
                     accessFailure = null
@@ -1549,11 +1606,14 @@ private fun WindowsApp(
             lastMessage = "Операция недоступна в тестовом режиме."
             return
         }
+        if (busy || authCancelling || authJob?.isActive == true) return
         scope.launch {
-            if (busy) return@launch
             runWindowsUiAction(
                 setBusy = { busy = it },
-                onFailure = { lastMessage = it },
+                onFailure = {
+                    lastMessage = it
+                    lastMessageIsError = true
+                },
             ) {
                 controller.run("logout")
                 val snapshot = loadWindowsUiSnapshot(
@@ -1562,13 +1622,23 @@ private fun WindowsApp(
                     readAppRouting = controller::appRoutingState,
                     readRoutes = controller::availableRoutes,
                 )
+                connectionStatus = ConnectionStatus.Disconnected
+                tunnelStartedAtMillis = null
+                latestLatencyMs = null
+                liveTelemetry = WindowsLiveTelemetrySnapshot()
+                bootstrapExpiresAt = 0L
+                bootstrapMessage = ""
                 sessionState = snapshot.session
                 applyConfigSnapshot(snapshot.config)
                 availableRoutes = snapshot.routes
                 appRoutingState = snapshot.appRouting
                 accessFailure = null
                 accessPending = false
+                if (!sessionState.ready) {
+                    routeStack = WindowsRouteStack()
+                }
                 lastMessage = "Вышли из аккаунта. Войдите через браузер/QR, Мудрое Древо или вставьте подписку."
+                lastMessageIsError = false
             }
         }
     }
@@ -1703,46 +1773,52 @@ private fun WindowsApp(
                             }
                             else -> false
                         }
-                    } else if (keyEvent.isCtrlPressed && sessionState.ready && !busy) {
-                        when (keyEvent.key) {
-                            Key.One -> { navigateToRoute(WindowsRoute.Dashboard); true }
-                            Key.Two -> { navigateToRoute(WindowsRoute.Routing); true }
-                            Key.Three -> { navigateToRoute(WindowsRoute.Routes); true }
-                            Key.Four -> { navigateToRoute(WindowsRoute.Settings); true }
-                            Key.F -> {
-                                navigateToRoute(WindowsRoute.Routing)
-                                scope.launch {
-                                    delay(160)
-                                    runCatching { routingSearchFocusRequester.requestFocus() }
+                    } else if (keyEvent.isCtrlPressed && !busy) {
+                        if (keyEvent.key == Key.V && (effectiveRoute == WindowsRoute.Dashboard || effectiveRoute == WindowsRoute.Access)) {
+                            val clip = clipboardManager.getText()?.text?.trim().orEmpty()
+                            if (clip.startsWith("http", ignoreCase = true) || clip.startsWith("gates://", ignoreCase = true)) {
+                                manualSubscription = clip
+                                if (effectiveRoute != WindowsRoute.Access) {
+                                    navigateToRoute(WindowsRoute.Access)
+                                } else {
+                                    lastMessage = "Ссылка подписки вставлена. Нажмите «Добавить подписку» для импорта."
+                                    lastMessageIsError = false
                                 }
                                 true
-                            }
-                            Key.R -> {
-                                when (effectiveRoute) {
-                                    WindowsRoute.Routing -> {
-                                        refreshRunningApps()
-                                        refreshActiveNetworkApps()
+                            } else false
+                        } else if (sessionState.ready) {
+                            when (keyEvent.key) {
+                                Key.One -> { navigateToRoute(WindowsRoute.Dashboard); true }
+                                Key.Two -> { navigateToRoute(WindowsRoute.Routing); true }
+                                Key.Three -> { navigateToRoute(WindowsRoute.Routes); true }
+                                Key.Four -> { navigateToRoute(WindowsRoute.Settings); true }
+                                Key.F -> {
+                                    navigateToRoute(WindowsRoute.Routing)
+                                    scope.launch {
+                                        delay(160)
+                                        runCatching { routingSearchFocusRequester.requestFocus() }
                                     }
-                                    WindowsRoute.Tools -> {
-                                        refreshToolsStatus()
-                                        refreshActiveNetworkApps()
-                                    }
-                                    WindowsRoute.Logs -> refreshLogs(logSourceFilter)
-                                    else -> refreshActiveNetworkApps()
+                                    true
                                 }
-                                true
+                                Key.R -> {
+                                    when (effectiveRoute) {
+                                        WindowsRoute.Routing -> {
+                                            refreshRunningApps()
+                                            refreshActiveNetworkApps()
+                                        }
+                                        WindowsRoute.Tools -> {
+                                            refreshToolsStatus()
+                                            refreshActiveNetworkApps()
+                                        }
+                                        WindowsRoute.Logs -> refreshLogs(logSourceFilter)
+                                        else -> refreshActiveNetworkApps()
+                                    }
+                                    true
+                                }
+                                else -> false
                             }
-                            Key.V -> {
-                                if (effectiveRoute == WindowsRoute.Dashboard) {
-                                    val clip = clipboardManager.getText()?.text?.trim().orEmpty()
-                                    if (clip.startsWith("http", ignoreCase = true) || clip.startsWith("gates://", ignoreCase = true)) {
-                                        manualSubscription = clip
-                                        navigateToRoute(WindowsRoute.Access)
-                                        true
-                                    } else false
-                                } else false
-                            }
-                            else -> false
+                        } else {
+                            false
                         }
                     } else {
                         false
@@ -2267,10 +2343,14 @@ private fun WindowsApp(
                         WindowsRoute.Access -> {
                             GatesAccessScreen(
                                 signedIn = sessionState.signedIn,
-                                busy = busy,
+                                busy = busy || authCancelling,
                                 message = when (authorizationPhase) {
-                                    WindowsAuthorizationPhase.Starting -> "Начинаю вход в браузере."
-                                    WindowsAuthorizationPhase.Waiting -> "Подтвердите вход в браузере."
+                                    WindowsAuthorizationPhase.Starting -> "Начинаю вход…"
+                                    WindowsAuthorizationPhase.Waiting -> if (authorizationPrompt?.verificationUri?.let(::isLoopbackAuthorizationUri) == false) {
+                                        "Отсканируйте QR-код на телефоне или подтвердите вход в браузере."
+                                    } else {
+                                        "Подтвердите вход в браузере."
+                                    }
                                     WindowsAuthorizationPhase.ReceivingProfile -> "Получаю личную конфигурацию."
                                     else -> lastMessage
                                 },
@@ -2278,6 +2358,7 @@ private fun WindowsApp(
                                 onManualInputChanged = { manualSubscription = it },
                                 onImport = { launchManualImport() },
                                 onLogin = { launchAuthSetup() },
+                                onStartQrLogin = { launchQrLogin() },
                                 onCancel = {
                                     manualSubscription = ""
                                     routeStack = routeStack.popBack()
@@ -2302,11 +2383,28 @@ private fun WindowsApp(
                                 onCopyAuthorizationUri = authorizationPrompt?.verificationUri?.takeIf { it.isNotBlank() }?.let { uri ->
                                     {
                                         clipboardManager.setText(AnnotatedString(uri))
-                                        lastMessage = "Ссылка для входа скопирована. Откройте её на телефоне или в браузере."
+                                        lastMessage = windowsCopyAuthorizationUriMessage(uri)
+                                        lastMessageIsError = false
                                     }
                                 },
                                 onCancelAuthorization = {
-                                    if (controller.cancelPendingAuthorization { authJob?.cancel() }) lastMessage = "Вход отменён."
+                                    val jobToCancel = authJob
+                                    if (!authCancelling && controller.cancelPendingAuthorization { jobToCancel?.cancel() }) {
+                                        authCancelling = true
+                                        lastMessage = "Отменяю вход…"
+                                        lastMessageIsError = false
+                                        scope.launch {
+                                            try {
+                                                jobToCancel?.join()
+                                            } finally {
+                                                if (authJob === jobToCancel) authJob = null
+                                                authCancelling = false
+                                                busy = false
+                                                lastMessage = "Вход отменён."
+                                                lastMessageIsError = false
+                                            }
+                                        }
+                                    }
                                 },
                                 profileReady = sessionState.ready,
                                 accountLabel = sessionState.accountLabel,

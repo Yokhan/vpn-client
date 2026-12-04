@@ -104,8 +104,8 @@ private fun targetIdForUrl(url: String): String? = when {
     "youtube.com/generate_204" in url -> "youtube_204"
     "google.com/generate_204" in url || "gstatic.com/generate_204" in url -> "gstatic_204"
     "api.telegram.org" in url -> "telegram_home"
-    "cloak.yokhanfitness.ru" in url -> "cloak_root"
-    "naive.yokhanfitness.ru" in url -> "naive_home"
+    "cloak.yokhan.xyz" in url -> "cloak_root"
+    "app.yokhan.xyz" in url -> "app_edge"
     else -> null
 }
 

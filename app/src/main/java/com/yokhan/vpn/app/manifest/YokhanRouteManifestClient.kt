@@ -11,29 +11,43 @@ class YokhanRouteManifestClient(
 ) {
 
     fun fetchAndCache(url: String): YokhanRouteManifestResult {
-        val cached = store.loadVerified(verifier, url)
         return try {
             val rawJson = fetchRawManifest(url, useProxy = false)
             val manifest = verifier.verify(rawJson)
             store.save(url, rawJson, manifest)
             YokhanRouteManifestResult.Updated(manifest)
         } catch (directError: Exception) {
-            Logs.w(directError)
+            runCatching { Logs.w(directError) }
             try {
                 val rawJson = fetchRawManifest(url, useProxy = true)
                 val manifest = verifier.verify(rawJson)
                 store.save(url, rawJson, manifest)
                 YokhanRouteManifestResult.Updated(manifest)
             } catch (proxyError: Exception) {
-                Logs.w(proxyError)
-                if (cached != null) {
-                    YokhanRouteManifestResult.Cached(cached)
-                } else {
-                    YokhanRouteManifestResult.Unavailable(
-                        proxyError.message ?: proxyError.javaClass.simpleName,
-                        null,
-                    )
-                }
+                runCatching { Logs.w(proxyError) }
+                resolveOfflineFallback(store.loadRaw(url), verifier, proxyError)
+            }
+        }
+    }
+
+    internal companion object {
+        const val USER_AGENT = "GATES-Android/manifest-v1"
+
+        internal fun resolveOfflineFallback(
+            rawCachedJson: String?,
+            verifier: YokhanRouteManifestVerifier,
+            fetchError: Exception,
+        ): YokhanRouteManifestResult {
+            val cached = rawCachedJson?.let { raw ->
+                runCatching { verifier.verifyOfflineFallback(raw) }.getOrNull()
+            }
+            return if (cached != null) {
+                YokhanRouteManifestResult.Cached(cached)
+            } else {
+                YokhanRouteManifestResult.Unavailable(
+                    fetchError.message ?: fetchError.javaClass.simpleName,
+                    null,
+                )
             }
         }
     }
@@ -57,9 +71,5 @@ class YokhanRouteManifestClient(
         } finally {
             client.close()
         }
-    }
-
-    private companion object {
-        const val USER_AGENT = "GATES-Android/manifest-v1"
     }
 }

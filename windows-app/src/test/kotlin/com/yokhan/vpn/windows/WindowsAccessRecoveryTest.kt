@@ -470,6 +470,121 @@ class WindowsAccessRecoveryTest {
         assertTrue(controller.sessionState().ready)
     }
 
+    @Test
+    fun devicePendingAndRequestOpenMapToDedicatedPendingCodesWithLocalizedCopy() = runBlocking {
+        windowsDpapiAvailable()
+        val root = Files.createTempDirectory("gates-auth-device-pending-").toFile()
+        val seenUrls = mutableListOf<String>()
+        val http = RecoveryHttpClient { request, _ ->
+            seenUrls += request.uri().toString()
+            when {
+                request.uri().path.endsWith("/api/app/singbox") ->
+                    409 to """{"status":"pending","code":"GATES_DEVICE_PENDING","error":"VPN key is not ready yet"}"""
+                request.uri().toString().startsWith("https://app.yokhan.xyz") &&
+                    request.uri().path.endsWith("/api/app/access-request") ->
+                    503 to """{"error":"primary unavailable"}"""
+                request.uri().toString().startsWith("https://cloak.yokhan.xyz") &&
+                    request.uri().path.endsWith("/api/app/access-request") ->
+                    409 to """{"error":"already open"}"""
+                else -> error("Unexpected request ${request.uri()}")
+            }
+        }
+        val controller = controller(root, http)
+        seedAuth(root)
+
+        val pendingDevice = controller.run("import-app")
+        assertEquals(409, pendingDevice.exitCode)
+        assertEquals(WindowsAccessCode.DEVICE_PENDING, pendingDevice.accessFailure?.code)
+        assertTrue(pendingDevice.accessPending)
+        assertEquals(
+            "Ключ для этого устройства готовится. Повторите через несколько секунд.",
+            windowsUiResultMessage("import-app", pendingDevice),
+        )
+
+        val requestOpen = controller.run("access-request")
+        assertEquals(409, requestOpen.exitCode)
+        assertEquals(WindowsAccessCode.REQUEST_OPEN, requestOpen.accessFailure?.code)
+        assertTrue(requestOpen.accessPending)
+        assertEquals(
+            "Заявка на доступ уже ожидает одобрения.",
+            windowsUiResultMessage("access-request", requestOpen),
+        )
+        assertTrue(seenUrls.any { it.startsWith("https://app.yokhan.xyz") && it.endsWith("/api/app/access-request") })
+        assertTrue(seenUrls.any { it.startsWith("https://cloak.yokhan.xyz") && it.endsWith("/api/app/access-request") })
+    }
+
+    @Test
+    fun importAppMergesAuthenticatedXhttpProfileOutOfTheBox() = runBlocking {
+        windowsDpapiAvailable()
+        val root = Files.createTempDirectory("gates-auth-xhttp-merge-").toFile()
+        val http = RecoveryHttpClient { request, _ ->
+            when {
+                request.uri().path.endsWith("/api/app/singbox") -> 200 to PROFILE
+                request.uri().path.endsWith("/api/app/xhttp") -> 200 to XHTTP_PROFILE
+                else -> error("Unexpected request ${request.uri()}")
+            }
+        }
+        val controller = controller(root, http)
+        seedAuth(root)
+
+        val result = controller.run("import-app")
+        assertEquals(0, result.exitCode, result.output)
+        assertEquals("xhttp", controller.readConfig().activeRoute)
+        val savedJson = root.resolve("runtime/account.singbox.json").readText()
+        val tags = JsonParser.parseString(savedJson).asJsonObject
+            .getAsJsonArray("outbounds")
+            .map { it.asJsonObject.get("tag").asString }
+        assertTrue("xhttp" in tags, "Expected merged xhttp outbound, got $tags")
+        assertTrue("nl-tcp" in tags, "Expected original singbox route preserved, got $tags")
+    }
+
+    @Test
+    fun loginQrUsesDeviceCodeDirectlyWithoutAutoOpeningBrowserAndCopyDistinguishesLoopback() = runBlocking {
+        windowsDpapiAvailable()
+        val root = Files.createTempDirectory("gates-auth-qr-").toFile()
+        var deviceCalls = 0
+        var browserOpens = 0
+        val http = RecoveryHttpClient { request, _ ->
+            when {
+                request.uri().path.endsWith("openid-configuration") -> 200 to METADATA_WITH_AUTH_AND_DEVICE
+                request.uri().path.endsWith("/auth/device") -> {
+                    deviceCalls += 1
+                    200 to DEVICE
+                }
+                request.uri().path.endsWith("/token") -> 200 to TOKENS
+                request.uri().path.endsWith("/api/app/singbox") -> 200 to PROFILE
+                else -> error("Unexpected request ${request.uri()}")
+            }
+        }
+        val controller = WindowsRuntimeController(
+            appDir = root,
+            accessOnly = true,
+            authHttpClient = http,
+            authorizationBrowser = { browserOpens += 1; true },
+            authorizationPause = {},
+        )
+
+        val result = controller.run(WINDOWS_ACCESS_QR_COMMAND)
+        assertEquals(0, result.exitCode, result.output)
+        assertEquals(1, deviceCalls)
+        assertEquals(0, browserOpens)
+
+        val loopbackMsg = windowsCopyAuthorizationUriMessage(
+            "https://auth.yokhan.xyz/realms/yokhan/protocol/openid-connect/auth?redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fcallback",
+        )
+        assertEquals("Ссылка скопирована. Откройте её в браузере на этом компьютере.", loopbackMsg)
+        assertEquals(
+            "Ссылка скопирована. Откройте её в браузере на этом компьютере.",
+            windowsCopyAuthorizationUriMessage("http://localhost:8080/callback"),
+        )
+        assertEquals(
+            "Ссылка скопирована. Откройте её в браузере на этом компьютере.",
+            windowsCopyAuthorizationUriMessage("http://[::1]:8080/callback"),
+        )
+        val deviceMsg = windowsCopyAuthorizationUriMessage("https://auth.yokhan.xyz/realms/yokhan/device?user_code=ABCD-EFGH")
+        assertTrue("на телефоне" in deviceMsg, deviceMsg)
+    }
+
     private fun controller(root: File, http: HttpClient): WindowsRuntimeController =
         WindowsRuntimeController(
             appDir = root,
@@ -501,10 +616,14 @@ class WindowsAccessRecoveryTest {
             """{"issuer":"$ISSUER","device_authorization_endpoint":"$ISSUER/protocol/openid-connect/auth/device","token_endpoint":"$ISSUER/protocol/openid-connect/token"}"""
         private const val METADATA_WITH_USERINFO =
             """{"issuer":"$ISSUER","device_authorization_endpoint":"$ISSUER/protocol/openid-connect/auth/device","token_endpoint":"$ISSUER/protocol/openid-connect/token","userinfo_endpoint":"$ISSUER/protocol/openid-connect/userinfo"}"""
+        private const val METADATA_WITH_AUTH_AND_DEVICE =
+            """{"issuer":"$ISSUER","authorization_endpoint":"$ISSUER/protocol/openid-connect/auth","device_authorization_endpoint":"$ISSUER/protocol/openid-connect/auth/device","token_endpoint":"$ISSUER/protocol/openid-connect/token"}"""
         private const val DEVICE =
             """{"device_code":"DEVICE_SENTINEL","user_code":"ABCD-EFGH","verification_uri":"$ISSUER/device?user_code=ABCD-EFGH","expires_in":600,"interval":2}"""
         private const val PROFILE =
             """{"outbounds":[{"type":"vless","tag":"nl-tcp","server":"example.invalid","server_port":443}]}"""
+        private const val XHTTP_PROFILE =
+            """{"outbounds":[{"type":"direct","tag":"direct"},{"type":"vless","tag":"xhttp","server":"203.0.113.10","server_port":443,"uuid":"00000000-0000-4000-8000-000000000001","tls":{"enabled":true,"server_name":"entry.example.com","reality":{"enabled":true,"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","short_id":"abcd"},"utls":{"enabled":true,"fingerprint":"chrome"}},"transport":{"type":"xhttp","host":"entry.example.com","path":"/lab","mode":"auto"}}]}"""
         private const val ERROR_UNLINKED =
             """{"error":"access not linked","code":"GATES_ACCESS_NOT_LINKED"}"""
         private const val ERROR_DEVICE =

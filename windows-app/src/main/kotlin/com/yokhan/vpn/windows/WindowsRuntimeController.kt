@@ -97,7 +97,7 @@ private val GATES_DEFAULT_TUN_ADDRESS = listOf("172.30.248.1/30")
 private val GATES_LEGACY_SING_BOX_TUN_ADDRESS = listOf("172.19.0.1/30")
 
 data class WindowsAppConfig(
-    val subscriptionUrl: String = "https://cloak.yokhanfitness.ru/api/sub/REPLACE_WITH_PERSONAL_TOKEN",
+    val subscriptionUrl: String = "https://cloak.yokhan.xyz/api/sub/REPLACE_WITH_PERSONAL_TOKEN",
     val profileSource: String = "legacy",
     val bootstrapExpiresAtEpochMillis: Long = 0L,
     val appApiBaseUrl: String = GATES_APP_API_BASE_URL,
@@ -160,8 +160,8 @@ data class WindowsAppConfig(
         "https://api.telegram.org",
         "https://vk.com",
         "https://rutube.ru",
-        "https://cloak.yokhanfitness.ru",
-        "https://naive.yokhanfitness.ru",
+        "https://cloak.yokhan.xyz",
+        "https://app.yokhan.xyz",
     ),
 )
 
@@ -169,6 +169,14 @@ private data class PhysicalBindTarget(
     val interfaceName: String?,
     val ipv4: String?,
     val source: String,
+)
+
+private data class WindowsXhttpResolveCache(
+    val server: String = "",
+    val serverIps: List<String> = emptyList(),
+    val interfaceName: String? = null,
+    val ipv4: String? = null,
+    val updatedAtEpochMillis: Long = 0L,
 )
 
 private data class WindowsAuthState(
@@ -789,12 +797,15 @@ class WindowsRuntimeController(
     private val localProxyAddressProvider: ((WindowsAppConfig) -> InetSocketAddress?)? = null,
     private val autoStartLauncherProvider: () -> String? = ::defaultSelfLauncher,
     private val registryCommandRunner: ((List<String>) -> RuntimeCommandResult)? = null,
+    private val xhttpDnsResolver: (String) -> List<String> = ::resolveWindowsIpv4,
 ) {
     internal val authorizationPrompt = MutableStateFlow<WindowsAuthorizationPrompt?>(null)
     internal val authorizationPhase = MutableStateFlow(WindowsAuthorizationPhase.Idle)
     private val authorizationCommitLock = Any()
     @Volatile
     private var cachedAutoPhysicalBind: Pair<Long, PhysicalBindTarget>? = null
+    @Volatile
+    private var cachedXhttpResolve: WindowsXhttpResolveCache? = null
 
     fun cancelPendingAuthorization(cancel: () -> Unit): Boolean = synchronized(authorizationCommitLock) {
         if (authorizationPrompt.value == null) false else { cancel(); true }
@@ -822,6 +833,7 @@ class WindowsRuntimeController(
         get() = profileFile(readConfig().profileSource)
     private val generatedConfigFile = File(runtimeDir, "config.json")
     private val xhttpSpecFile = File(runtimeDir, "xhttp-spec.json")
+    private val xhttpLastResolveFile = File(runtimeDir, "xhttp-last-resolve.json")
     private val generatedModeFile = File(runtimeDir, "generated-mode.txt")
     private val pidFile = File(runtimeDir, "sing-box.pid")
     private val processStateFile = File(runtimeDir, "process-state.json")
@@ -975,10 +987,13 @@ class WindowsRuntimeController(
 
     fun sessionState(): WindowsSessionState {
         ensureDirs()
-        val auth = readAuthState(readConfig())
+        val config = readConfig()
+        val auth = readAuthState(config)
         val signedIn = auth != null && !auth.requiresReauthentication &&
             (auth.expiresAtEpochSecond > Instant.now().epochSecond || auth.refreshToken.isNotBlank())
-        val hasImportedConfig = hasSavedProfile()
+        val bootstrapExpired = isBootstrapProfile(config) &&
+            config.bootstrapExpiresAtEpochMillis in 1..System.currentTimeMillis()
+        val hasImportedConfig = !bootstrapExpired && hasSavedProfile()
         return WindowsSessionState(
             signedIn = signedIn,
             hasImportedConfig = hasImportedConfig,
@@ -1297,7 +1312,7 @@ class WindowsRuntimeController(
     }
 
     suspend fun run(command: String, route: String? = null): RuntimeCommandResult {
-        if (accessOnly && command !in WINDOWS_ACCESS_ONLY_COMMANDS) {
+        if (accessOnly && command !in WINDOWS_ACCESS_ONLY_COMMANDS && command != WINDOWS_ACCESS_QR_COMMAND) {
             return RuntimeCommandResult(403, "Операция запрещена в изолированной проверке доступа.")
         }
         val result = runCatching {
@@ -1305,12 +1320,19 @@ class WindowsRuntimeController(
                 "init" -> initialize()
                 "login" -> {
                     val context = currentCoroutineContext()
-                    runInterruptible(Dispatchers.IO) { login { context.ensureActive() } }
+                    runInterruptible(Dispatchers.IO) { login(forceDeviceCode = false) { context.ensureActive() } }
+                }
+                WINDOWS_ACCESS_QR_COMMAND -> {
+                    val context = currentCoroutineContext()
+                    runInterruptible(Dispatchers.IO) { login(forceDeviceCode = true) { context.ensureActive() } }
                 }
                 "logout" -> logout()
                 "import-app" -> importAuthenticatedAppConfig()
                 "access-request" -> requestAppAccess()
-                "bootstrap-claim" -> claimBootstrapAccess(route.orEmpty())
+                "bootstrap-claim" -> {
+                    val context = currentCoroutineContext()
+                    runInterruptible(Dispatchers.IO) { claimBootstrapAccess(route.orEmpty()) { context.ensureActive() } }
+                }
                 "import-sub" -> importSubscription(route)
                 "generate" -> generateConfig()
                 "check" -> checkConfig()
@@ -1384,7 +1406,10 @@ class WindowsRuntimeController(
         )
     }
 
-    private fun login(checkActive: () -> Unit = {}): RuntimeCommandResult {
+    private fun login(
+        forceDeviceCode: Boolean = false,
+        checkActive: () -> Unit = {},
+    ): RuntimeCommandResult {
         try {
         authorizationPhase.value = WindowsAuthorizationPhase.Starting
         checkActive()
@@ -1394,7 +1419,11 @@ class WindowsRuntimeController(
             fetchJson("${config.authIssuer}/.well-known/openid-configuration", secureAuth = true)
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw CancellationException("Authorization cancelled").apply { initCause(interrupted) }
         } catch (_: Exception) {
+            checkActive()
             return RuntimeCommandResult(
                 1,
                 "Authorization server metadata is unavailable.",
@@ -1445,7 +1474,7 @@ class WindowsRuntimeController(
                 ),
             )
         }
-        if (authorizationEndpoint != null) {
+        if (!forceDeviceCode && authorizationEndpoint != null) {
             val loopbackAttempt = loginWithAuthorizationCode(
                 config = config,
                 metadata = metadata,
@@ -1474,7 +1503,14 @@ class WindowsRuntimeController(
                 ),
             )
         }
-        return loginWithDeviceCode(config, metadata, deviceEndpoint, tokenEndpoint, checkActive)
+        return loginWithDeviceCode(
+            config = config,
+            metadata = metadata,
+            deviceEndpoint = deviceEndpoint,
+            tokenEndpoint = tokenEndpoint,
+            checkActive = checkActive,
+            autoOpenBrowser = !forceDeviceCode,
+        )
         } finally {
             authorizationPrompt.value = null
             authorizationPhase.value = WindowsAuthorizationPhase.Idle
@@ -1599,7 +1635,11 @@ class WindowsRuntimeController(
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw CancellationException("Authorization cancelled").apply { initCause(interrupted) }
             } catch (_: Exception) {
+                checkActive()
                 return RuntimeCommandResult(
                     1,
                     "Login token exchange failed.",
@@ -1625,6 +1665,7 @@ class WindowsRuntimeController(
         deviceEndpoint: String,
         tokenEndpoint: String,
         checkActive: () -> Unit,
+        autoOpenBrowser: Boolean = true,
     ): RuntimeCommandResult {
         val pkce = newPkcePair()
         val deviceResponse = try {
@@ -1639,7 +1680,11 @@ class WindowsRuntimeController(
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw CancellationException("Authorization cancelled").apply { initCause(interrupted) }
         } catch (_: Exception) {
+            checkActive()
             return RuntimeCommandResult(
                 1,
                 "Login start failed.",
@@ -1683,13 +1728,18 @@ class WindowsRuntimeController(
         checkActive()
         authorizationPrompt.value = WindowsAuthorizationPrompt(device.verificationUri, device.userCode)
         authorizationPhase.value = WindowsAuthorizationPhase.Waiting
-        val opened = openUri(device.verificationUri)
+        val opened = if (autoOpenBrowser) openUri(device.verificationUri) else false
         val startedAt = Instant.now().epochSecond
         val deadline = startedAt + device.expiresIn
         while (Instant.now().epochSecond < deadline) {
             checkActive()
             val pauseMillis = intervalSeconds.coerceIn(2L, 60L) * 1000L
-            authorizationPause?.invoke(pauseMillis) ?: Thread.sleep(pauseMillis)
+            try {
+                authorizationPause?.invoke(pauseMillis) ?: Thread.sleep(pauseMillis)
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw CancellationException("Authorization cancelled").apply { initCause(interrupted) }
+            }
             checkActive()
             val tokenResponse = try {
                 postForm(
@@ -1703,7 +1753,11 @@ class WindowsRuntimeController(
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw CancellationException("Authorization cancelled").apply { initCause(interrupted) }
             } catch (_: Exception) {
+                checkActive()
                 return RuntimeCommandResult(
                     1,
                     "Login token exchange failed.",
@@ -1745,7 +1799,7 @@ class WindowsRuntimeController(
             1,
             buildString {
                 append("Login timed out.")
-                if (!opened) append(" Browser could not be opened.")
+                if (autoOpenBrowser && !opened) append(" Browser could not be opened.")
             },
             accessFailure = WindowsAccessFailure(WindowsAccessStage.AUTHORIZATION, WindowsAccessCode.AUTH_TIMEOUT),
         )
@@ -1911,6 +1965,15 @@ class WindowsRuntimeController(
             if (response.statusCode() == 401) requireReauthentication(config)
             val backendCode = windowsBackendAccessCode(response.body())
             var failure = windowsAccessFailure(WindowsAccessStage.PROFILE, response.statusCode(), backendCode)
+            if (failure.code == WindowsAccessCode.APP_ROUTE_UNAVAILABLE) {
+                val xhttpFallback = fetchOptionalAuthenticatedXhttpProfile(config, token)
+                if (xhttpFallback != null && hasImportedTunnelProfile(xhttpFallback)) {
+                    val storedFallback = storeImportedProfile("account", xhttpFallback)
+                    return if (storedFallback.exitCode == 0) storedFallback else storedFallback.copy(
+                        accessFailure = windowsProfileAccessFailure(storedFallback.output),
+                    )
+                }
+            }
             if (failure.code == WindowsAccessCode.ACCESS_NOT_LINKED) {
                 failure = probeAppAccess(config, token, failure)
             }
@@ -1919,13 +1982,59 @@ class WindowsRuntimeController(
                 "App config fetch failed: HTTP ${response.statusCode()}" +
                     backendCode?.let { " ($it)" }.orEmpty(),
                 accessFailure = failure,
-                accessPending = failure.code == WindowsAccessCode.ACCESS_PENDING,
+                accessPending = failure.code.isPendingState(),
             )
         }
-        val stored = storeImportedProfile("account", response.body())
+        val singboxBody = response.body()
+        val xhttpBody = fetchOptionalAuthenticatedXhttpProfile(config, token)
+        val effectiveProfileJson = if (xhttpBody != null) {
+            mergeWindowsXhttpProfile(singboxBody, xhttpBody)
+        } else {
+            singboxBody
+        }
+        val stored = storeImportedProfile("account", effectiveProfileJson)
         return if (stored.exitCode == 0) stored else stored.copy(
             accessFailure = windowsProfileAccessFailure(stored.output),
         )
+    }
+
+    /**
+     * Fetches the authenticated XHTTP profile from `/api/app/xhttp` (matching Android)
+     * with `cloak.yokhan.xyz` and local proxy fallback. Returns null when unavailable
+     * so callers cleanly fall back to `/api/app/singbox`.
+     */
+    private fun fetchOptionalAuthenticatedXhttpProfile(
+        config: WindowsAppConfig,
+        bearerToken: String,
+    ): String? {
+        val xhttpQuery = mutableMapOf(
+            "platform" to WINDOWS_PLATFORM,
+            "device" to config.authDevice,
+        )
+        if (config.authRoom.isNotBlank()) {
+            xhttpQuery["room"] = config.authRoom
+        }
+        val xhttpResponse = try {
+            sendAppApiGetWithFallback(
+                config = config,
+                path = "/api/app/xhttp",
+                query = xhttpQuery,
+                bearerToken = bearerToken,
+                extraHeaders = mapOf("X-Yokhan-Device" to config.authDevice),
+                timeoutSeconds = 20,
+                allowRedirects = false,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw CancellationException("Profile sync cancelled").apply { initCause(interrupted) }
+        } catch (_: Exception) {
+            return null
+        }
+        if (xhttpResponse.statusCode() !in 200..299) return null
+        val body = xhttpResponse.body()
+        return body.takeIf { it.contains("\"xhttp\"") }
     }
 
     /** Distinguish an open access request from a genuinely unlinked account. */
@@ -1969,6 +2078,7 @@ class WindowsRuntimeController(
         )
         return if (probed.code in setOf(
                 WindowsAccessCode.ACCESS_NOT_LINKED,
+                WindowsAccessCode.DEVICE_PENDING,
                 WindowsAccessCode.USER_NOT_FOUND,
                 WindowsAccessCode.DEVICE_NOT_FOUND,
                 WindowsAccessCode.ROOM_FORBIDDEN,
@@ -2009,20 +2119,21 @@ class WindowsRuntimeController(
             )
         }
         val payload = JsonObject().apply { addProperty("device", config.authDevice) }
-        val request = HttpRequest.newBuilder(URI.create(appEndpoint(config, "/api/app/access-request")))
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-            .header("Authorization", "Bearer $token")
-            .header("X-Yokhan-Device", config.authDevice)
-            .header("X-Yokhan-Client", "GATES-Windows")
-            .header("X-Yokhan-App-Version", WINDOWS_APP_VERSION)
-            .timeout(Duration.ofSeconds(20))
-            .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
-            .build()
         val response = try {
-            httpClient(allowRedirects = false).send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+            sendAppApiPostWithFallback(
+                config = config,
+                path = "/api/app/access-request",
+                bodyJson = gson.toJson(payload),
+                bearerToken = token,
+                timeoutSeconds = 20,
+                extraHeaders = mapOf("X-Yokhan-Device" to config.authDevice),
+                allowRedirects = false,
+            )
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw CancellationException("Access request cancelled").apply { initCause(interrupted) }
         } catch (_: Exception) {
             return RuntimeCommandResult(
                 1,
@@ -2042,7 +2153,7 @@ class WindowsRuntimeController(
                 "Access request failed: HTTP ${response.statusCode()}" +
                     backendCode?.let { " ($it)" }.orEmpty(),
                 accessFailure = failure,
-                accessPending = failure.code == WindowsAccessCode.ACCESS_PENDING,
+                accessPending = failure.code.isPendingState(),
             )
         }
         return RuntimeCommandResult(
@@ -2058,7 +2169,11 @@ class WindowsRuntimeController(
      * without VPN, raises a tightly-scoped embedded seed XHTTP tunnel (yokhan.xyz only)
      * and enforces the server's 24-hour per-device ban + personal 15-minute UUID through it.
      */
-    private fun claimBootstrapAccess(code: String): RuntimeCommandResult {
+    private fun claimBootstrapAccess(
+        code: String,
+        checkActive: () -> Unit = {},
+    ): RuntimeCommandResult {
+        checkActive()
         ensureDirs()
         val config = readConfig()
         val normalizedCode = WiseTreeAccess.normalizeCode(code)
@@ -2074,7 +2189,8 @@ class WindowsRuntimeController(
                 addProperty("platform", "windows")
             },
         )
-        val directResponse = runCatching {
+        checkActive()
+        val directResponse = try {
             sendAppApiPostWithFallback(
                 config = config,
                 path = "/api/bootstrap/claim",
@@ -2083,18 +2199,24 @@ class WindowsRuntimeController(
                 extraHeaders = mapOf("X-Yokhan-Device" to deviceId),
                 allowRedirects = false,
             )
-        }.getOrElse { error ->
-            if (error is CancellationException) throw error
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw CancellationException("Bootstrap access cancelled").apply { initCause(interrupted) }
+        } catch (_: Exception) {
+            checkActive()
             null
         }
+        checkActive()
         if (directResponse != null && directResponse.statusCode() < 500) {
             return if (directResponse.statusCode() in 200..299) {
-                applyClaimedBootstrapSubscription(directResponse.body())
+                applyClaimedBootstrapSubscription(directResponse.body(), checkActive)
             } else {
                 bootstrapClaimErrorResult(directResponse.statusCode())
             }
         }
-        return claimBootstrapThroughEmbeddedTunnel(payloadJson, deviceId)
+        return claimBootstrapThroughEmbeddedTunnel(payloadJson, deviceId, checkActive)
     }
 
     private fun bootstrapClaimErrorResult(statusCode: Int): RuntimeCommandResult {
@@ -2113,7 +2235,11 @@ class WindowsRuntimeController(
         return serviceRunning || localRunning
     }
 
-    private fun applyClaimedBootstrapSubscription(responseBody: String): RuntimeCommandResult {
+    private fun applyClaimedBootstrapSubscription(
+        responseBody: String,
+        checkActive: () -> Unit = {},
+    ): RuntimeCommandResult {
+        checkActive()
         val bodyObj = runCatching { JsonParser.parseString(responseBody).asJsonObject }.getOrNull()
         val subscriptionUrl = bodyObj?.get("subscription_url")?.asString?.trim().orEmpty()
         if (subscriptionUrl.isBlank()) {
@@ -2129,12 +2255,14 @@ class WindowsRuntimeController(
             bootstrapExpiresAtEpochMillis = expiresAtMillis,
         )
         if (imported.exitCode != 0) return imported
+        checkActive()
         if (isBootstrapTunnelRunning()) {
             stop()
         }
+        checkActive()
         val connected = connect(allowAccountSync = false)
         return if (connected.exitCode == 0) {
-            awaitBootstrapRelayReady(readConfig())
+            awaitBootstrapRelayReady(readConfig(), checkActive)
             RuntimeCommandResult(
                 0,
                 "Проход Древа открыт на 15 минут. Войдите в аккаунт GATES или вставьте личную подписку.",
@@ -2147,6 +2275,7 @@ class WindowsRuntimeController(
     private fun claimBootstrapThroughEmbeddedTunnel(
         payloadJson: String,
         deviceId: String,
+        checkActive: () -> Unit = {},
     ): RuntimeCommandResult {
         val bootstrapProfileFile = profileFile("bootstrap")
         val prevBootstrapProfile = bootstrapProfileFile.takeIf { it.isFile }?.let(profileStore::readBytes)
@@ -2166,11 +2295,13 @@ class WindowsRuntimeController(
                 }
             }
         }
+        checkActive()
         if (isBootstrapTunnelRunning()) {
             stop()
         }
         var committed = false
         try {
+            checkActive()
             val seedExpiresAt = System.currentTimeMillis() + 15 * 60 * 1000L
             val seedStored = storeImportedProfile(
                 source = "bootstrap",
@@ -2179,15 +2310,17 @@ class WindowsRuntimeController(
                 bootstrapExpiresAtEpochMillis = seedExpiresAt,
             )
             if (seedStored.exitCode != 0) return seedStored
+            checkActive()
             val seedConnected = connect(allowAccountSync = false)
             if (seedConnected.exitCode != 0) {
                 return seedConnected
             }
-            awaitBootstrapRelayReady(readConfig())
+            awaitBootstrapRelayReady(readConfig(), checkActive)
             var tunnelResponse: HttpResponse<String>? = null
             val maxAttempts = if (authHttpClient != null) 1 else 3
             for (attempt in 1..maxAttempts) {
-                val response = runCatching {
+                checkActive()
+                val response = try {
                     sendAppApiPostWithFallback(
                         config = readConfig(),
                         path = "/api/bootstrap/claim",
@@ -2196,8 +2329,13 @@ class WindowsRuntimeController(
                         extraHeaders = mapOf("X-Yokhan-Device" to deviceId),
                         allowRedirects = false,
                     )
-                }.getOrElse { error ->
-                    if (error is CancellationException) throw error
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (interrupted: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw CancellationException("Bootstrap access cancelled").apply { initCause(interrupted) }
+                } catch (_: Exception) {
+                    checkActive()
                     null
                 }
                 if (response != null) {
@@ -2205,16 +2343,23 @@ class WindowsRuntimeController(
                     if (response.statusCode() < 500) break
                 }
                 if (attempt < maxAttempts) {
-                    runCatching { Thread.sleep(1_200L) }
+                    checkActive()
+                    try {
+                        Thread.sleep(1_200L)
+                    } catch (interrupted: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw CancellationException("Bootstrap access cancelled").apply { initCause(interrupted) }
+                    }
                 }
             }
+            checkActive()
             if (tunnelResponse == null || tunnelResponse.statusCode() >= 500) {
                 return RuntimeCommandResult(1, "Не удалось связаться с сервером разового доступа.")
             }
             if (tunnelResponse.statusCode() !in 200..299) {
                 return bootstrapClaimErrorResult(tunnelResponse.statusCode())
             }
-            val applied = applyClaimedBootstrapSubscription(tunnelResponse.body())
+            val applied = applyClaimedBootstrapSubscription(tunnelResponse.body(), checkActive)
             if (applied.exitCode == 0) {
                 committed = true
             }
@@ -2226,15 +2371,25 @@ class WindowsRuntimeController(
         }
     }
 
-    private fun awaitBootstrapRelayReady(config: WindowsAppConfig) {
+    private fun awaitBootstrapRelayReady(
+        config: WindowsAppConfig,
+        checkActive: () -> Unit = {},
+    ) {
         if (authHttpClient != null) return
         if (!allowRuntimeServiceDelegation && managedProcess()?.isAlive != true) return
         val probeUrl = appEndpoint(config, "/api/health")
         val deadline = System.currentTimeMillis() + 6_500L
         while (System.currentTimeMillis() < deadline) {
+            checkActive()
             val res = runCatching { curl(config, probeUrl, timeoutSeconds = 3) }.getOrNull()
             if (res != null && res.exitCode == 0 && res.output.trimStart().startsWith("2")) return
-            runCatching { Thread.sleep(1_500L) }
+            checkActive()
+            try {
+                Thread.sleep(1_500L)
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw CancellationException("Bootstrap access cancelled").apply { initCause(interrupted) }
+            }
         }
     }
 
@@ -2347,33 +2502,69 @@ class WindowsRuntimeController(
         val root = JsonParser.parseString(profileStore.readText(rawConfigFile, StandardCharsets.UTF_8)).asJsonObject
         root.add("inbounds", buildInbounds(appConfig, runtimeMode))
         val resolvedPhysicalBind = if (appConfig.physicalBindEnabled == true) {
-            resolvePhysicalBindTarget(appConfig)
+            resolvePhysicalBindTarget(appConfig) ?: fallbackCachedXhttpPhysicalBind(appConfig)
         } else {
             null
         }
+        val xhttpRequested = appConfig.activeRoute == WINDOWS_XHTTP_ROUTE_TAG
+        val xhttpEligibleInAuto = appConfig.activeRoute == "auto"
+        var xhttpPin: String? = null
         val xhttpPlan = if (windowsXhttpEnabled(root)) {
-            if (appConfig.activeRoute != WINDOWS_XHTTP_ROUTE_TAG) {
+            if (!xhttpRequested && !xhttpEligibleInAuto) {
                 stripWindowsXhttpOutbound(root)
                 null
             } else {
+                val hasOtherProxyRoutes = hasNonXhttpProxyRoute(root)
+                val failOrStrip: (String) -> RuntimeCommandResult? = { reason ->
+                    if (xhttpRequested || !hasOtherProxyRoutes) {
+                        RuntimeCommandResult(1, reason)
+                    } else {
+                        stripWindowsXhttpOutbound(root)
+                        null
+                    }
+                }
                 if (runtimeMode != "tun") {
-                    return RuntimeCommandResult(1, "XHTTP транспорт доступен только в режиме TUN через GATES Runtime service.")
-                }
-                val sidecarPort = chooseWindowsXhttpPort(appConfig.xhttpSidecarPort) { port ->
-                    port != appConfig.socksPort && port != appConfig.httpPort
-                } ?: return RuntimeCommandResult(1, "Нет свободного локального порта для XHTTP sidecar.")
-                val bind = resolvedPhysicalBind?.let { WindowsXhttpBind(it.interfaceName, it.ipv4) }
-                val bindInterface = bind?.interfaceName?.takeIf { it.isNotBlank() }
-                if (bindInterface == null || isWindowsTunInterfaceAlias(bindInterface, appConfig.tunInterfaceName)) {
-                    return RuntimeCommandResult(
-                        1,
-                        "XHTTP в режиме TUN требует Physical bind к физическому интерфейсу (не TUN).",
-                    )
-                }
-                try {
-                    applyWindowsXhttpTransport(root, appConfig.copy(xhttpSidecarPort = sidecarPort), bind)
-                } catch (failure: IllegalArgumentException) {
-                    return RuntimeCommandResult(1, failure.message ?: "XHTTP профиль не поддерживается.")
+                    failOrStrip("XHTTP транспорт доступен только в режиме TUN через GATES Runtime service.")?.let { return it }
+                    null
+                } else {
+                    val pin = xrayPinProvider()
+                    if (pin == null) {
+                        failOrStrip("XHTTP runtime is not installed or is not pinned. Reinstall GATES.")?.let { return it }
+                        null
+                    } else {
+                        val sidecarPort = chooseWindowsXhttpPort(appConfig.xhttpSidecarPort) { port ->
+                            port != appConfig.socksPort && port != appConfig.httpPort
+                        }
+                        if (sidecarPort == null) {
+                            failOrStrip("Нет свободного локального порта для XHTTP sidecar.")?.let { return it }
+                            null
+                        } else {
+                            val bind = resolvedPhysicalBind?.let { WindowsXhttpBind(it.interfaceName, it.ipv4) }
+                            val bindInterface = bind?.interfaceName?.takeIf { it.isNotBlank() }
+                            if (bindInterface == null || isWindowsTunInterfaceAlias(bindInterface, appConfig.tunInterfaceName)) {
+                                failOrStrip("XHTTP в режиме TUN требует Physical bind к физическому интерфейсу (не TUN).")?.let { return it }
+                                null
+                            } else {
+                                val xhttpServerHost = windowsXhttpOutbound(root)?.get("server")?.asString.orEmpty()
+                                val plan = try {
+                                    applyWindowsXhttpTransport(
+                                        root = root,
+                                        config = appConfig.copy(xhttpSidecarPort = sidecarPort),
+                                        bind = bind,
+                                        resolve = ::resolveXhttpServerIpsWithCache,
+                                    )
+                                } catch (failure: IllegalArgumentException) {
+                                    failOrStrip(failure.message ?: "XHTTP профиль не поддерживается.")?.let { return it }
+                                    null
+                                }
+                                if (plan != null) {
+                                    xhttpPin = pin
+                                    persistXhttpResolveCache(xhttpServerHost, plan.serverIps, bind)
+                                }
+                                plan
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -2383,18 +2574,22 @@ class WindowsRuntimeController(
         normalizeDns(root, appConfig)
         normalizeRoute(root, appConfig, runtimeMode)
         applyPhysicalBind(root, appConfig, resolvedPhysicalBind)
-        generatedModeFile.writeText(runtimeMode, StandardCharsets.US_ASCII)
-        generatedConfigFile.writeText(gson.toJson(root), StandardCharsets.UTF_8)
-        if (xhttpPlan != null) {
-            val pin = xrayPinProvider()
+        val xhttpSpecJson = if (xhttpPlan != null) {
+            val pin = xhttpPin
                 ?: return RuntimeCommandResult(1, "XHTTP runtime is not installed or is not pinned. Reinstall GATES.")
             val finalRoute = root.getAsJsonObject("route")?.get("final")?.asString
-            val spec = windowsXhttpSpecJson(
+            windowsXhttpSpecJson(
                 xhttpPlan,
                 required = finalRoute == xhttpPlan.outboundTag || isBootstrapProfile(appConfig),
                 executableSha256 = pin,
             )
-            profileStore.writeAtomic(xhttpSpecFile, spec.toByteArray(StandardCharsets.UTF_8))
+        } else {
+            null
+        }
+        generatedModeFile.writeText(runtimeMode, StandardCharsets.US_ASCII)
+        generatedConfigFile.writeText(gson.toJson(root), StandardCharsets.UTF_8)
+        if (xhttpSpecJson != null) {
+            profileStore.writeAtomic(xhttpSpecFile, xhttpSpecJson.toByteArray(StandardCharsets.UTF_8))
         } else {
             runCatching { xhttpSpecFile.delete() }
         }
@@ -2411,6 +2606,65 @@ class WindowsRuntimeController(
                 check
             }
         }
+    }
+
+    private fun hasNonXhttpProxyRoute(root: JsonObject): Boolean {
+        val outbounds = root.getAsJsonArray("outbounds") ?: return false
+        return outbounds.any { element ->
+            val outbound = element.takeIf { it.isJsonObject }?.asJsonObject ?: return@any false
+            val type = outbound.get("type")?.asString
+            val tag = outbound.get("tag")?.asString.orEmpty()
+            val isXhttp = type == "vless" && outbound.getAsJsonObject("transport")?.get("type")?.asString == "xhttp"
+            !isXhttp && type in setOf("vless", "naive", "hysteria2") && tag.isNotBlank()
+        }
+    }
+
+    private fun readXhttpResolveCache(): WindowsXhttpResolveCache? {
+        cachedXhttpResolve?.let { return it }
+        if (!xhttpLastResolveFile.isFile) return null
+        return runCatching {
+            val raw = profileStore.readText(xhttpLastResolveFile, StandardCharsets.UTF_8)
+            gson.fromJson(raw, WindowsXhttpResolveCache::class.java)
+        }.getOrNull()?.also { cachedXhttpResolve = it }
+    }
+
+    private fun persistXhttpResolveCache(
+        server: String,
+        serverIps: List<String>,
+        bind: WindowsXhttpBind?,
+    ) {
+        val validIps = serverIps.filter(::isWindowsIpv4Literal).distinct().take(4)
+        val iface = bind?.interfaceName?.takeIf { it.isNotBlank() }
+        if (server.isBlank() && iface == null) return
+        val entry = WindowsXhttpResolveCache(
+            server = server.trim(),
+            serverIps = validIps,
+            interfaceName = iface,
+            ipv4 = bind?.ipv4?.takeIf { it.isNotBlank() },
+            updatedAtEpochMillis = System.currentTimeMillis(),
+        )
+        cachedXhttpResolve = entry
+        runCatching {
+            profileStore.writeAtomic(xhttpLastResolveFile, gson.toJson(entry).toByteArray(StandardCharsets.UTF_8))
+        }
+    }
+
+    private fun resolveXhttpServerIpsWithCache(host: String): List<String> {
+        val live = xhttpDnsResolver(host).filter(::isWindowsIpv4Literal).distinct().take(4)
+        if (live.isNotEmpty()) return live
+        val cached = readXhttpResolveCache() ?: return emptyList()
+        if (!cached.server.equals(host.trim(), ignoreCase = true)) return emptyList()
+        return cached.serverIps.filter(::isWindowsIpv4Literal).distinct().take(4)
+    }
+
+    private fun fallbackCachedXhttpPhysicalBind(config: WindowsAppConfig): PhysicalBindTarget? {
+        if (config.physicalBindEnabled != true) return null
+        if (!config.physicalBindInterface.isNullOrBlank() || !config.physicalBindIpv4.isNullOrBlank()) return null
+        val cached = readXhttpResolveCache() ?: return null
+        val iface = cached.interfaceName?.takeIf {
+            it.isNotBlank() && !isWindowsTunInterfaceAlias(it, config.tunInterfaceName)
+        } ?: return null
+        return PhysicalBindTarget(iface, cached.ipv4?.takeIf { it.isNotBlank() }, "cached-offline")
     }
 
     private fun effectiveRuntimeMode(config: WindowsAppConfig, forceProxyMode: Boolean = false): String =
@@ -4280,11 +4534,11 @@ class WindowsRuntimeController(
         }
         if (config.activeRoute == "auto" && "auto" !in tags) {
             val health = fetchRouteHealthSnapshot(config)
-            val availableProxyRoutes = (if (config.profileSource == "account") {
+            val availableProxyRoutes = if (config.profileSource == "account") {
                 validWindowsProxyRouteTags(outbounds)
             } else {
                 tags.filter { it != "direct" }
-            }).filterNot { it == WINDOWS_XHTTP_ROUTE_TAG }
+            }
             val candidates = orderWindowsRoutesByHealth(
                 windowsAutoRouteCandidates(
                     config.routeOrder,
@@ -4392,9 +4646,9 @@ class WindowsRuntimeController(
             runCatching { URI.create(config.authIssuer).host }.getOrNull(),
         ).mapNotNull { host ->
             val clean = host.trim().trim('.').lowercase()
-            clean.takeIf { it.isNotBlank() && !it.endsWith("yokhan.xyz") && !it.endsWith("yokhanfitness.ru") }
+            clean.takeIf { it.isNotBlank() && !it.endsWith("yokhan.xyz") && !it.endsWith("yokhanfitness.ru") } // legacy-bootstrap-compat
         }
-        return (listOf("yokhan.xyz", "yokhanfitness.ru") + extras).distinct()
+        return (listOf("yokhan.xyz", "yokhanfitness.ru") + extras).distinct() // legacy-bootstrap-compat
     }
 
     private fun normalizeAppRouteRules(route: JsonObject, config: WindowsAppConfig) {
@@ -4840,17 +5094,21 @@ class WindowsRuntimeController(
         }.getOrNull()
     }
 
-    private fun freshAccessToken(config: WindowsAppConfig): String? = authStateStore.transaction {
-        val state = readAuthState(config) ?: return@transaction null
-        if (state.requiresReauthentication) return@transaction null
-        if (state.accessToken.isNotBlank() && state.expiresAtEpochSecond > Instant.now().epochSecond + 90) {
-            return@transaction state.accessToken
+    private fun freshAccessToken(config: WindowsAppConfig): String? {
+        val state = authStateStore.transaction {
+            readAuthState(config)
+        } ?: return null
+        if (state.requiresReauthentication) return null
+        val now = Instant.now().epochSecond
+        if (state.accessToken.isNotBlank() && state.expiresAtEpochSecond > now + 90) {
+            return state.accessToken
         }
         if (state.refreshToken.isBlank() || state.tokenEndpoint.isBlank()) {
-            return@transaction state.accessToken.takeIf { it.isNotBlank() && state.expiresAtEpochSecond > Instant.now().epochSecond }
+            return state.accessToken.takeIf { it.isNotBlank() && state.expiresAtEpochSecond > now }
         }
+        val endpoint = validatedWindowsAuthEndpoint(config.authIssuer, state.tokenEndpoint)
         val response = postForm(
-            validatedWindowsAuthEndpoint(config.authIssuer, state.tokenEndpoint),
+            endpoint,
             mapOf(
                 "grant_type" to "refresh_token",
                 "refresh_token" to state.refreshToken,
@@ -4860,15 +5118,26 @@ class WindowsRuntimeController(
         if (response.statusCode() !in 200..299) {
             val failure = runCatching { JsonParser.parseString(response.body()).asJsonObject.get("error")?.asString }.getOrNull()
             if (failure in setOf("invalid_grant", "invalid_token") || response.statusCode() == 401) {
-                requireReauthentication(config)
-                return@transaction null
+                authStateStore.transaction {
+                    val latest = readAuthState(config)
+                    if (latest != null && latest.refreshToken == state.refreshToken && latest.accountSubject == state.accountSubject) {
+                        authStateStore.write(gson.toJson(latest.copy(requiresReauthentication = true)))
+                    }
+                }
+                return null
             }
-            if (state.accessToken.isNotBlank() && state.expiresAtEpochSecond > Instant.now().epochSecond) return@transaction state.accessToken
+            if (state.accessToken.isNotBlank() && state.expiresAtEpochSecond > Instant.now().epochSecond) return state.accessToken
             error("Token refresh failed: HTTP ${response.statusCode()}")
         }
         val tokenPayload = JsonParser.parseString(response.body()).asJsonObject
-        saveAuthState(config, state.tokenEndpoint, tokenPayload, state)
-        tokenPayload.get("access_token")?.asString?.takeIf { it.isNotBlank() }
+        val newAccessToken = tokenPayload.get("access_token")?.asString?.takeIf { it.isNotBlank() }
+        authStateStore.transaction {
+            val latest = readAuthState(config)
+            if (latest != null && latest.accountSubject == state.accountSubject) {
+                saveAuthState(config, state.tokenEndpoint, tokenPayload, latest)
+            }
+        }
+        return newAccessToken
     }
 
     private fun requireReauthentication(config: WindowsAppConfig) = authStateStore.transaction {
@@ -4879,7 +5148,37 @@ class WindowsRuntimeController(
         ensureDirs()
         authorizationPrompt.value = null
         authorizationPhase.value = WindowsAuthorizationPhase.Idle
+        if (!accessOnly && isBootstrapTunnelRunning()) {
+            runCatching { stop() }
+        }
         authStateStore.clear()
+        val config = readConfig()
+        runCatching { accountConfigFile.delete() }
+        runCatching { bootstrapConfigFile.delete() }
+        if (config.profileSource in setOf("account", "bootstrap") || isBootstrapProfile(config)) {
+            runCatching { generatedConfigFile.delete() }
+            runCatching { xhttpSpecFile.delete() }
+            profileStore.transaction {
+                val latest = readConfig()
+                val cleanedSubUrl = if (latest.subscriptionUrl.contains("/api/bootstrap/")) {
+                    WindowsAppConfig().subscriptionUrl
+                } else {
+                    latest.subscriptionUrl
+                }
+                val cleanedSource = if (latest.profileSource == "bootstrap" || isBootstrapProfile(latest)) {
+                    "account"
+                } else {
+                    latest.profileSource
+                }
+                writeConfig(
+                    latest.copy(
+                        profileSource = cleanedSource,
+                        subscriptionUrl = cleanedSubUrl,
+                        bootstrapExpiresAtEpochMillis = 0L,
+                    ),
+                )
+            }
+        }
         return RuntimeCommandResult(0, "Вы вышли из аккаунта.")
     }
 
@@ -4982,6 +5281,9 @@ class WindowsRuntimeController(
                     client.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (interrupted: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw CancellationException("Request cancelled").apply { initCause(interrupted) }
                 } catch (error: Exception) {
                     lastError = error
                     continue

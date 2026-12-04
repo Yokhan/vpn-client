@@ -200,21 +200,48 @@ private class AtomicRecoveryDeliveryStore(
     }
 }
 
-private fun sendRecoveryPayload(payload: ByteArray): Boolean {
+internal val WINDOWS_RECOVERY_REPORT_URLS = listOf(
+    "https://app.yokhan.xyz/gates/api/app/bug-report",
+    "https://cloak.yokhan.xyz/gates/api/app/bug-report",
+)
+
+private fun sendRecoveryPayload(payload: ByteArray): Boolean =
+    sendRecoveryPayloadWithFallback(payload)
+
+internal fun sendRecoveryPayloadWithFallback(
+    payload: ByteArray,
+    urls: List<String> = WINDOWS_RECOVERY_REPORT_URLS,
+    deliver: (String, ByteArray) -> Boolean = ::postRecoveryPayload,
+): Boolean {
     if (payload.size > RecoveryDeliveryQueue.MAX_PAYLOAD_BYTES) return false
+    for (url in urls.distinct()) {
+        val delivered = try {
+            deliver(url, payload)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return false
+        } catch (_: Exception) {
+            false
+        }
+        if (delivered) return true
+    }
+    return false
+}
+
+private fun postRecoveryPayload(url: String, payload: ByteArray): Boolean {
     val client = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(5))
         .followRedirects(HttpClient.Redirect.NEVER)
         .build()
-    val request = HttpRequest.newBuilder(URI.create(RECOVERY_REPORT_URL))
+    val request = HttpRequest.newBuilder(URI.create(url))
         .timeout(Duration.ofSeconds(10))
         .header("Accept", "application/json")
         .header("Content-Type", "application/json; charset=utf-8")
         .POST(HttpRequest.BodyPublishers.ofByteArray(payload))
         .build()
     val response = client.send(request, HttpResponse.BodyHandlers.ofInputStream())
-    response.body().close()
+    response.body().use { }
     return response.statusCode() in 200..299
 }
-
-private const val RECOVERY_REPORT_URL = "https://app.yokhan.xyz/gates/api/app/bug-report"

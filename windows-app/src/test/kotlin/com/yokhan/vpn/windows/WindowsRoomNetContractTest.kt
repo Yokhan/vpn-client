@@ -51,7 +51,8 @@ class WindowsRoomNetContractTest {
             "wss://user@api.example/api/app/roomnet/ws",
             "wss://api.example/api/app/roomnet/ws?existing=1",
             "wss://api.example/api/app/roomnet/ws#fragment",
-            "wss://cloak.yokhanfitness.ru/api/app/roomnet/ws/",
+            "wss://cloak.yokhan.xyz/gates/api/app/roomnet/ws/",
+            "wss://cloak.yokhanfitness.ru/api/app/roomnet/ws",
         ).forEach { advertised ->
             assertFailsWith<IllegalArgumentException> {
                 canonicalWindowsRoomNetWebSocketUrl("https://api.example", advertised, "d", "")

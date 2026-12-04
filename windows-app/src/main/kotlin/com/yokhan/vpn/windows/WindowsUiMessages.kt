@@ -37,12 +37,15 @@ internal fun windowsUiResultMessage(command: String, result: RuntimeCommandResul
         result.accessFailure?.let { failure ->
             windowsUiAccessFailureMessage(command, failure)?.let { return it }
         }
+        if ("Время разового доступа Древа истекло" in result.output) {
+            return "Время разового доступа Древа истекло. Войдите в аккаунт или запросите доступ снова."
+        }
         if (failureCode == "GATES_CONNECT_FAILED") {
             return "Не удалось подключиться. Код: GATES_CONNECT_FAILED."
         }
     }
     if (result.exitCode != 0) return when (command) {
-        "login", "import-app" -> if (result.exitCode == 401) "Сессия истекла. Войдите снова." else "Не удалось получить доступ."
+        "login", WINDOWS_ACCESS_QR_COMMAND, "import-app" -> if (result.exitCode == 401) "Сессия истекла. Войдите снова." else "Не удалось получить доступ."
         "logout" -> "Не удалось выйти из аккаунта."
         "access-request" -> "Не удалось отправить заявку на доступ."
         "bootstrap-claim" -> localizedFirstLineOrFallback(result.output, "Не удалось активировать разовый доступ.")
@@ -76,7 +79,7 @@ internal fun windowsUiResultMessage(command: String, result: RuntimeCommandResul
         else -> "Не удалось выполнить операцию."
     }
     return when (command) {
-        "login", "import-app" -> "Доступ обновлён."
+        "login", WINDOWS_ACCESS_QR_COMMAND, "import-app" -> "Доступ обновлён."
         "logout" -> "Вы вышли из аккаунта."
         "access-request" -> "Заявка на доступ отправлена. Ожидайте одобрения."
         "bootstrap-claim" -> localizedFirstLineOrFallback(result.output, "Разовый доступ активирован.")
@@ -199,13 +202,15 @@ internal fun windowsRuntimeSetupStage(result: RuntimeCommandResult): String? =
  * Returns null for unknown codes so the existing command fallback still applies.
  */
 internal fun windowsUiAccessFailureMessage(command: String, failure: WindowsAccessFailure): String? {
-    val completedSignIn = command == "login" && failure.stage == WindowsAccessStage.PROFILE
+    val completedSignIn = command in setOf("login", WINDOWS_ACCESS_QR_COMMAND) && failure.stage == WindowsAccessStage.PROFILE
     return when (failure.code) {
         WindowsAccessCode.ACCESS_NOT_LINKED ->
             if (completedSignIn) "Вход выполнен, но доступ GATES не привязан к аккаунту. Войдите под другим аккаунтом или запросите доступ."
             else "Доступ GATES не привязан к аккаунту. Войдите под другим аккаунтом или запросите доступ."
         WindowsAccessCode.ACCESS_PENDING ->
             "Заявка на доступ ожидает одобрения. Нажмите «Проверить статус» после одобрения."
+        WindowsAccessCode.DEVICE_PENDING ->
+            "Ключ для этого устройства готовится. Повторите через несколько секунд."
         WindowsAccessCode.USER_NOT_FOUND ->
             "Аккаунт не найден на сервере GATES. Проверьте, что вход выполнен под нужным аккаунтом, или запросите доступ."
         WindowsAccessCode.DEVICE_NOT_FOUND ->

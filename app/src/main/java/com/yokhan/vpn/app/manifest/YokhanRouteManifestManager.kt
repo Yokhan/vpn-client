@@ -101,11 +101,13 @@ object YokhanRouteManifestManager {
         manifestFingerprint = manifest.routingFingerprint(),
     )
 
-    private fun String.routeIdFromProfileName(): String? {
-        val normalized = lowercase()
-        return listOf("bridge", "relay", "naive", "hy2")
+    internal fun routeIdFromProfileName(profileName: String): String? {
+        val normalized = profileName.lowercase()
+        return listOf("xhttp", "nl-tcp", "bridge", "relay", "naive", "hy2")
             .firstOrNull { routeId -> routeId in normalized }
     }
+
+    private fun String.routeIdFromProfileName(): String? = routeIdFromProfileName(this)
 
     private suspend fun findManifestUrl(): String? {
         val subscriptions = SagerDatabase.groupDao.subscriptions()

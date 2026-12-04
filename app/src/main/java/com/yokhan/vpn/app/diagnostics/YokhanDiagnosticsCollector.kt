@@ -840,8 +840,8 @@ object YokhanDiagnosticsCollector {
         ProbeTarget("yandex", "Yandex", "https://ya.ru/", "ru_direct"),
         ProbeTarget("vk", "VK", "https://vk.com/", "ru_direct"),
         ProbeTarget("rutube", "Rutube", "https://rutube.ru/", "ru_direct"),
-        ProbeTarget("cloak_root", "Cloak edge", "https://cloak.yokhanfitness.ru/", "edge"),
-        ProbeTarget("naive_home", "Naive edge", "https://naive.yokhanfitness.ru/", "edge"),
+        ProbeTarget("cloak_root", "Cloak edge", "https://cloak.yokhan.xyz/", "edge"),
+        ProbeTarget("app_edge", "App edge", "https://app.yokhan.xyz/", "edge"),
     )
 
     private val STABILITY_PROBES = listOf(
@@ -849,8 +849,8 @@ object YokhanDiagnosticsCollector {
         ProbeTarget("telegram_home", "Telegram stability", "https://telegram.org/", "foreign_stability"),
         ProbeTarget("yandex", "Yandex stability", "https://ya.ru/", "ru_direct_stability"),
         ProbeTarget("rutube", "Rutube stability", "https://rutube.ru/", "ru_direct_stability"),
-        ProbeTarget("cloak_root", "Cloak edge stability", "https://cloak.yokhanfitness.ru/", "edge_stability"),
-        ProbeTarget("naive_home", "Naive edge stability", "https://naive.yokhanfitness.ru/", "edge_stability"),
+        ProbeTarget("cloak_root", "Cloak edge stability", "https://cloak.yokhan.xyz/", "edge_stability"),
+        ProbeTarget("app_edge", "App edge stability", "https://app.yokhan.xyz/", "edge_stability"),
     )
 
     private val DOWNLOAD_PROBES = listOf(
@@ -858,15 +858,15 @@ object YokhanDiagnosticsCollector {
         DownloadTarget("telegram_static", "Telegram static", "https://telegram.org/img/t_logo.svg", "foreign_download", 128 * 1024),
         DownloadTarget("rutube_home", "Rutube home", "https://rutube.ru/", "ru_direct_download", 256 * 1024),
         DownloadTarget("vk_home", "VK home", "https://vk.com/", "ru_direct_download", 256 * 1024),
-        DownloadTarget("cloak_root", "Cloak edge", "https://cloak.yokhanfitness.ru/", "edge_download", 256 * 1024),
-        DownloadTarget("naive_home", "Naive edge", "https://naive.yokhanfitness.ru/", "edge_download", 256 * 1024),
+        DownloadTarget("cloak_root", "Cloak edge", "https://cloak.yokhan.xyz/", "edge_download", 256 * 1024),
+        DownloadTarget("app_edge", "App edge", "https://app.yokhan.xyz/", "edge_download", 256 * 1024),
     )
 
     private val UDP_PROBES = listOf(
         UdpTarget("youtube_udp_443", "YouTube UDP 443 send", "www.youtube.com", 443, "udp_quic_hint"),
         UdpTarget("telegram_udp_443", "Telegram UDP 443 send", "telegram.org", 443, "udp_quic_hint"),
-        UdpTarget("cloak_udp_443", "Cloak UDP 443 send", "cloak.yokhanfitness.ru", 443, "udp_quic_hint"),
-        UdpTarget("naive_udp_443", "Naive UDP 443 send", "naive.yokhanfitness.ru", 443, "udp_quic_hint"),
+        UdpTarget("cloak_udp_443", "Cloak UDP 443 send", "cloak.yokhan.xyz", 443, "udp_quic_hint"),
+        UdpTarget("app_udp_443", "App UDP 443 send", "app.yokhan.xyz", 443, "udp_quic_hint"),
     )
 
     private val DIAGNOSTIC_USER_AGENTS = listOf(

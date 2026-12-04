@@ -21,6 +21,7 @@ enum class WindowsAccessCode {
     AUTH_UNAVAILABLE,
     ACCESS_NOT_LINKED,
     ACCESS_PENDING,
+    DEVICE_PENDING,
     USER_NOT_FOUND,
     DEVICE_NOT_FOUND,
     ROOM_FORBIDDEN,
@@ -44,8 +45,14 @@ data class WindowsAccessFailure(
 )
 
 internal const val WINDOWS_ACCESS_RESTART_COMMAND = "login"
+internal const val WINDOWS_ACCESS_QR_COMMAND = "login-qr"
 internal const val WINDOWS_ACCESS_RETRY_COMMAND = "import-app"
 internal const val WINDOWS_ACCESS_REQUEST_COMMAND = "access-request"
+
+internal fun WindowsAccessCode.isPendingState(): Boolean =
+    this == WindowsAccessCode.ACCESS_PENDING ||
+        this == WindowsAccessCode.DEVICE_PENDING ||
+        this == WindowsAccessCode.REQUEST_OPEN
 
 /** The primary access action refreshes a saved profile, otherwise it starts sign-in. */
 internal fun windowsAccessPrimaryCommand(signedIn: Boolean): String =
@@ -57,6 +64,7 @@ internal fun windowsAccessCommand(signedIn: Boolean, forceLogin: Boolean): Strin
 
 private val WINDOWS_BACKEND_ACCESS_CODES = mapOf(
     "GATES_ACCESS_NOT_LINKED" to WindowsAccessCode.ACCESS_NOT_LINKED,
+    "GATES_DEVICE_PENDING" to WindowsAccessCode.DEVICE_PENDING,
     "GATES_AUTH_REQUIRED" to WindowsAccessCode.AUTH_REQUIRED,
     "GATES_AUTH_UNAVAILABLE" to WindowsAccessCode.AUTH_UNAVAILABLE,
     "GATES_AUTH_FORBIDDEN" to WindowsAccessCode.AUTH_FORBIDDEN,
@@ -81,6 +89,7 @@ internal fun windowsAccessFailure(
         httpStatus == 401 -> WindowsAccessCode.AUTH_REQUIRED
         httpStatus == 403 -> WindowsAccessCode.ACCESS_NOT_LINKED
         httpStatus == 404 -> WindowsAccessCode.NOT_FOUND
+        httpStatus == 409 && stage == WindowsAccessStage.ACCESS_REQUEST -> WindowsAccessCode.REQUEST_OPEN
         httpStatus == 409 -> WindowsAccessCode.CONFLICT
         httpStatus == 429 -> WindowsAccessCode.RATE_LIMITED
         httpStatus >= 500 -> WindowsAccessCode.SERVER_ERROR
@@ -126,3 +135,21 @@ internal fun windowsSessionRefreshFailure(error: Exception): WindowsAccessCode {
         else -> WindowsAccessCode.TRANSPORT_ERROR
     }
 }
+
+internal fun isLoopbackAuthorizationUri(uri: String): Boolean {
+    val decoded = runCatching {
+        java.net.URLDecoder.decode(uri, java.nio.charset.StandardCharsets.UTF_8)
+    }.getOrDefault(uri)
+    val lower = decoded.lowercase()
+    return lower.contains("127.0.0.1") ||
+        lower.contains("://localhost") ||
+        lower.contains("=localhost") ||
+        lower.contains("[::1]")
+}
+
+internal fun windowsCopyAuthorizationUriMessage(uri: String): String =
+    if (isLoopbackAuthorizationUri(uri)) {
+        "Ссылка скопирована. Откройте её в браузере на этом компьютере."
+    } else {
+        "Ссылка для входа скопирована. Откройте её на телефоне или в браузере."
+    }

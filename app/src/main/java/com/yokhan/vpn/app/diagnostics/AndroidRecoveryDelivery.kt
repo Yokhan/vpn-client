@@ -439,10 +439,27 @@ internal object AndroidRecoveryDelivery {
         }
     }
 
-    private suspend fun post(payload: ByteArray): Boolean = try {
+    private suspend fun post(payload: ByteArray): Boolean {
+        for (targetUrl in reportUrls()) {
+            val delivered = try {
+                postToUrl(targetUrl, payload)
+            } catch (timeout: TimeoutCancellationException) {
+                if (!currentCoroutineContext().isActive) throw timeout
+                false
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+            if (delivered) return true
+        }
+        return false
+    }
+
+    private suspend fun postToUrl(targetUrl: String, payload: ByteArray): Boolean =
         withTimeout(HTTP_TIMEOUT_MS.toLong()) {
             val started = SystemClock.elapsedRealtime()
-            val connection = (URL(REPORT_URL).openConnection() as HttpURLConnection).apply {
+            val connection = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = HTTP_TIMEOUT_MS
                 readTimeout = HTTP_TIMEOUT_MS
@@ -454,7 +471,7 @@ internal object AndroidRecoveryDelivery {
             }
             try {
                 connection.useCancellable {
-                    check(url.host == REPORT_HOST && url.protocol == "https")
+                    check(url.host in ALLOWED_REPORT_HOSTS && url.protocol == "https")
                     check(SystemClock.elapsedRealtime() - started < HTTP_TIMEOUT_MS)
                     outputStream.use { it.write(payload) }
                     check(SystemClock.elapsedRealtime() - started < HTTP_TIMEOUT_MS)
@@ -479,9 +496,22 @@ internal object AndroidRecoveryDelivery {
                 connection.disconnect()
             }
         }
-    } catch (timeout: TimeoutCancellationException) {
-        if (!currentCoroutineContext().isActive) throw timeout
-        false
+
+    internal fun reportUrls(configuredBase: String = BuildConfig.YOKHAN_APP_API_BASE_URL): List<String> {
+        val base = configuredBase.trim().trimEnd('/')
+        val configured = if (base.startsWith("https://", ignoreCase = true)) {
+            "$base/api/app/bug-report"
+        } else {
+            ""
+        }
+        return listOf(
+            configured,
+            CLOAK_REPORT_URL,
+            REPORT_URL,
+        ).filter { candidate ->
+            candidate.startsWith("https://", ignoreCase = true) &&
+                runCatching { URL(candidate).host in ALLOWED_REPORT_HOSTS }.getOrDefault(false)
+        }.distinct()
     }
 
     private fun remainingTimeout(started: Long): Int {
@@ -502,7 +532,8 @@ internal object AndroidRecoveryDelivery {
     private val CORE_VERSION = Regex("[A-Za-z0-9._+\\-]+")
     private const val WORK_NAME = "automatic-recovery-reports"
     private const val REPORT_URL = "https://app.yokhan.xyz/gates/api/app/bug-report"
-    private const val REPORT_HOST = "app.yokhan.xyz"
+    private const val CLOAK_REPORT_URL = "https://cloak.yokhan.xyz/gates/api/app/bug-report"
+    private val ALLOWED_REPORT_HOSTS = setOf("app.yokhan.xyz", "cloak.yokhan.xyz")
     private const val HTTP_TIMEOUT_MS = 10_000
     private const val MAX_RESPONSE_BYTES = 4 * 1024
 }

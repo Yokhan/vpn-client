@@ -8,7 +8,7 @@ import java.nio.charset.StandardCharsets
 import java.util.Base64
 
 internal const val WINDOWS_ROOMNET_RETIRED_WEBSOCKET_URL =
-    "wss://cloak.yokhanfitness.ru/api/app/roomnet/ws"
+    "wss://cloak.yokhan.xyz/gates/api/app/roomnet/ws"
 internal const val WINDOWS_ROOMNET_MAX_DATAGRAM_BYTES = 65_507
 internal const val WINDOWS_ROOMNET_MAX_FLOW_COUNT = 64
 internal const val WINDOWS_ROOMNET_MAX_FLOWS_PER_PEER = 8

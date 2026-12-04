@@ -27,6 +27,7 @@ class WindowsUiMessagesCoverageTest {
             "prepare-runtime",
             "save-network-settings",
             "login",
+            "login-qr",
             "logout",
             "import-app",
             "access-request",

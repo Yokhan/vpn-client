@@ -631,6 +631,7 @@ class MainActivity : ThemedActivity(),
 
     override fun onResume() {
         super.onResume()
+        YokhanKeycloakAuth.onHostResumed(YokhanKeycloakAuth.isAuthReturnIntent(intent))
         YokhanAppUpdater.resumePendingInstall(this)
         if (selectedRoute.value == YokhanShellRoute.Home) {
             dashboardController.onShown()
@@ -703,7 +704,15 @@ class MainActivity : ThemedActivity(),
     }
 
     fun startYokhanForceLogin() {
-        YokhanKeycloakAuth.startLogin(this, yokhanAuthService)
+        YokhanKeycloakAuth.startLogin(this, yokhanAuthService, forceLogin = true)
+    }
+
+    fun cancelYokhanLogin() {
+        YokhanKeycloakAuth.cancelLogin(this)
+    }
+
+    fun requestYokhanAccess() {
+        YokhanKeycloakAuth.requestAccess(this, yokhanAuthService)
     }
 
     fun signOutYokhan() {
