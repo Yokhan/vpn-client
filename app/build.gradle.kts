@@ -99,6 +99,61 @@ if (yokhanXhttpSidecarEnabled) {
     }
 }
 
+val checkAndroidGatesStaticGuards = tasks.register("checkAndroidGatesStaticGuards") {
+    description = "Static anti-regression guards for Android Xray SSOT pinning, legacy branding cleanup, and auth API contract."
+    val xraySidecarPlatform = file("src/main/java/io/nekohasekai/sagernet/bg/proto/XraySidecarPlatform.kt")
+    val ukStringsXml = file("src/main/res/values-uk/strings.xml")
+    val shortcutsXml = file("src/main/res/xml/shortcuts.xml")
+    val configurationFragment = file("src/main/java/com/yokhan/vpn/app/ui/ConfigurationFragment.kt")
+    val keycloakAuth = file("src/main/java/com/yokhan/vpn/app/auth/YokhanKeycloakAuth.kt")
+    inputs.files(xraySidecarPlatform, ukStringsXml, shortcutsXml, configurationFragment, keycloakAuth)
+
+    doLast {
+        listOf(xraySidecarPlatform, ukStringsXml, shortcutsXml, configurationFragment, keycloakAuth).forEach { target ->
+            check(target.isFile) { "Expected Android source file is missing: ${target.relativeTo(projectDir).path}" }
+        }
+
+        val xrayPlatformText = xraySidecarPlatform.readText(Charsets.UTF_8)
+        check(
+            xrayPlatformText.contains("BuildConfig.YOKHAN_PINNED_XRAY_SHA256_ARM64") &&
+                xrayPlatformText.contains("BuildConfig.YOKHAN_PINNED_XRAY_SHA256_X86_64"),
+        ) {
+            "XraySidecarPlatform.kt must read pinned SHA-256 digests from BuildConfig."
+        }
+        val hardcodedSha256Match = Regex("\"[0-9a-fA-F]{64}\"").find(xrayPlatformText)
+        check(hardcodedSha256Match == null) {
+            "XraySidecarPlatform.kt must not contain hardcoded 64-char hex SHA-256 literals: found ${hardcodedSha256Match?.value}"
+        }
+
+        val ukStringsText = ukStringsXml.readText(Charsets.UTF_8)
+        check(!ukStringsText.contains("BUFF IT", ignoreCase = true)) {
+            "app/src/main/res/values-uk/strings.xml must not contain legacy \"BUFF IT\" branding"
+        }
+
+        val shortcutsText = shortcutsXml.readText(Charsets.UTF_8)
+        check(!shortcutsText.contains("ic_qu_shadowsocks_launcher")) {
+            "app/src/main/res/xml/shortcuts.xml must not reference legacy ic_qu_shadowsocks_launcher icon"
+        }
+
+        val configFragmentText = configurationFragment.readText(Charsets.UTF_8)
+        check(!configFragmentText.contains("SN Link")) {
+            "ConfigurationFragment.kt must not contain legacy \"SN Link\" copy"
+        }
+
+        val keycloakAuthText = keycloakAuth.readText(Charsets.UTF_8)
+        check(!keycloakAuthText.contains("/api/app/profiles")) {
+            "YokhanKeycloakAuth.kt must not call retired /api/app/profiles endpoint"
+        }
+        check(!keycloakAuthText.contains("profile=nekobox")) {
+            "YokhanKeycloakAuth.kt must not send legacy profile=nekobox query parameter"
+        }
+    }
+}
+
+tasks.matching { it.name == "preBuild" || it.name == "check" }.configureEach {
+    dependsOn(checkAndroidGatesStaticGuards)
+}
+
 android {
     compileOptions {
         isCoreLibraryDesugaringEnabled = true

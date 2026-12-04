@@ -259,13 +259,16 @@ tasks.register("checkWindowsReleaseMetadata") {
 }
 
 tasks.register("checkGatesStaticGuards") {
-    description = "Static anti-regression guards for CLI exit codes, installer SSOT version, and upgrade service preservation."
+    description = "Static anti-regression guards for CLI exit codes, installer SSOT version, upgrade service preservation, retired endpoints, and cancellation handling."
     val mainKt = file("src/main/kotlin/com/yokhan/vpn/windows/Main.kt")
     val bootstrapperCs = file("src/main/installer/GatesBootstrapper.cs")
     val bootstrapperManifest = file("src/main/installer/GatesBootstrapper.manifest")
     val mainWxs = file("src/main/jpackage/main.wxs")
     val installCmd = file("tools/GATES-install.cmd")
-    inputs.files(mainKt, bootstrapperCs, bootstrapperManifest, mainWxs, installCmd)
+    val windowsKotlinFiles = fileTree("src/main/kotlin") {
+        include("**/*.kt")
+    }
+    inputs.files(mainKt, bootstrapperCs, bootstrapperManifest, mainWxs, installCmd, windowsKotlinFiles)
 
     doLast {
         val mainKtText = decodeUtf8Strict(mainKt)
@@ -359,6 +362,82 @@ tasks.register("checkGatesStaticGuards") {
         check(unguardedCmdUninstalls.isEmpty()) {
             "GATES-install.cmd must never invoke msiexec /x without GATES_KEEP_SERVICE=1:\n" +
                 unguardedCmdUninstalls.joinToString("\n")
+        }
+
+        val hardcodedDevPathOffenders = mutableListOf<String>()
+        val retiredDomainOffenders = mutableListOf<String>()
+        val swallowedCancellationOffenders = mutableListOf<String>()
+        val ignoredCancellationRegex = Regex("""\bcatch\s*\(\s*_\s*:\s*(?:[\w.]+\.)?CancellationException\s*\)""")
+        val ignoredInterruptedRegex = Regex("""\bcatch\s*\(\s*_\s*:\s*(?:[\w.]+\.)?InterruptedException\s*\)""")
+        val throwKeywordRegex = Regex("""\bthrow\b""")
+
+        windowsKotlinFiles.files
+            .sortedBy { it.path }
+            .forEach { file ->
+                val relativePath = file.relativeTo(projectDir).path.replace('\\', '/')
+                val text = decodeUtf8Strict(file)
+                val lines = text.lines()
+
+                lines.forEachIndexed { index, line ->
+                    if (line.contains("YokhanIndependentVPN", ignoreCase = true)) {
+                        hardcodedDevPathOffenders += "$relativePath:${index + 1}: ${line.trim()}"
+                    }
+                    if (
+                        file.name != "WindowsEndpointMigration.kt" &&
+                        line.contains("yokhanfitness.ru", ignoreCase = true) &&
+                        !line.contains("// legacy-bootstrap-compat")
+                    ) {
+                        retiredDomainOffenders += "$relativePath:${index + 1}: ${line.trim()}"
+                    }
+                }
+
+                ignoredCancellationRegex.findAll(text).forEach { match ->
+                    val lineNo = text.substring(0, match.range.first).count { it == '\n' } + 1
+                    swallowedCancellationOffenders += "$relativePath:$lineNo: ${lines.getOrElse(lineNo - 1) { match.value }.trim()}"
+                }
+
+                ignoredInterruptedRegex.findAll(text).forEach { match ->
+                    val openBrace = text.indexOf('{', match.range.last)
+                    val catchBody = if (openBrace >= 0) {
+                        var depth = 0
+                        var closeBrace = text.length
+                        for (i in openBrace until text.length) {
+                            when (text[i]) {
+                                '{' -> depth++
+                                '}' -> {
+                                    depth--
+                                    if (depth == 0) {
+                                        closeBrace = i + 1
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        text.substring(openBrace, closeBrace)
+                    } else {
+                        ""
+                    }
+                    val restoresInterruptOrRethrows =
+                        catchBody.contains("Thread.currentThread().interrupt()") ||
+                            throwKeywordRegex.containsMatchIn(catchBody)
+                    if (!restoresInterruptOrRethrows) {
+                        val lineNo = text.substring(0, match.range.first).count { it == '\n' } + 1
+                        swallowedCancellationOffenders += "$relativePath:$lineNo: ${lines.getOrElse(lineNo - 1) { match.value }.trim()}"
+                    }
+                }
+            }
+
+        check(hardcodedDevPathOffenders.isEmpty()) {
+            "windows-app/src/main/kotlin must not contain hardcoded YokhanIndependentVPN developer paths:\n" +
+                hardcodedDevPathOffenders.joinToString("\n")
+        }
+        check(retiredDomainOffenders.isEmpty()) {
+            "windows-app/src/main/kotlin must not reference retired yokhanfitness.ru outside WindowsEndpointMigration.kt or // legacy-bootstrap-compat lines:\n" +
+                retiredDomainOffenders.joinToString("\n")
+        }
+        check(swallowedCancellationOffenders.isEmpty()) {
+            "windows-app/src/main/kotlin must not swallow CancellationException or InterruptedException with catch (_: ...):\n" +
+                swallowedCancellationOffenders.joinToString("\n")
         }
     }
 }

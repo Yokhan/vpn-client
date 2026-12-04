@@ -1,4 +1,4 @@
-﻿package com.yokhan.gates.shared.ui.form
+package com.yokhan.gates.shared.ui.form
 
 import androidx.compose.runtime.Immutable
 

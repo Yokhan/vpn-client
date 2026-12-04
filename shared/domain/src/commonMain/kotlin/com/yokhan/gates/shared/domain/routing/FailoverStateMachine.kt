@@ -70,7 +70,7 @@ fun reduceFailover(
     policy: FailoverPolicy = FailoverPolicy(),
 ): FailoverTransition = when (event) {
     is FailoverEvent.TunnelConnected -> onTunnelConnected(snapshot, event)
-    FailoverEvent.TunnelDisconnected -> FailoverTransition(FailoverSnapshot())
+    FailoverEvent.TunnelDisconnected -> onTunnelDisconnected(snapshot)
     is FailoverEvent.QualityObserved -> onQualityObserved(snapshot, event, policy)
     is FailoverEvent.CandidateSelected -> onCandidateSelected(snapshot, event, policy)
     is FailoverEvent.SwitchApplied -> onSwitchApplied(snapshot, event)
@@ -91,12 +91,25 @@ private fun onTunnelConnected(
     ),
 )
 
+private fun onTunnelDisconnected(snapshot: FailoverSnapshot): FailoverTransition = FailoverTransition(
+    FailoverSnapshot(
+        state = FailoverState.Offline,
+        previousKnownGoodRouteId = snapshot.previousKnownGoodRouteId,
+        lastSwitchAtEpochSeconds = snapshot.lastSwitchAtEpochSeconds,
+    ),
+)
+
 private fun onQualityObserved(
     snapshot: FailoverSnapshot,
     event: FailoverEvent.QualityObserved,
     policy: FailoverPolicy,
 ): FailoverTransition {
-    if (event.routeId != snapshot.currentRouteId) return FailoverTransition(snapshot)
+    if (snapshot.state == FailoverState.Offline ||
+        event.routeId.isBlank() ||
+        event.routeId != snapshot.currentRouteId
+    ) {
+        return FailoverTransition(snapshot)
+    }
     return when (event.qualityClass) {
         ConnectionQualityClass.Healthy -> verifiedCurrentRoute(snapshot)
         ConnectionQualityClass.Down -> startEvaluation(snapshot.copy(hasHardFailure = true))
@@ -141,7 +154,10 @@ private fun onCandidateSelected(
     event: FailoverEvent.CandidateSelected,
     policy: FailoverPolicy,
 ): FailoverTransition {
-    if (snapshot.state != FailoverState.Evaluating || event.routeId.isBlank()) {
+    if (snapshot.state != FailoverState.Evaluating ||
+        event.routeId.isBlank() ||
+        event.routeId == snapshot.currentRouteId
+    ) {
         return FailoverTransition(snapshot)
     }
     val candidate = snapshot.copy(candidateRouteId = event.routeId)
@@ -172,43 +188,81 @@ private fun isCooldownActive(
 private fun onSwitchApplied(
     snapshot: FailoverSnapshot,
     event: FailoverEvent.SwitchApplied,
-): FailoverTransition = FailoverTransition(
-    snapshot.copy(
-        state = FailoverState.Verifying,
-        currentRouteId = event.routeId,
-        lastSwitchAtEpochSeconds = event.nowEpochSeconds,
-    ),
-    listOf(FailoverAction(FailoverActionType.VerifyCandidate, event.routeId)),
-)
+): FailoverTransition {
+    if (snapshot.state != FailoverState.Switching ||
+        event.routeId.isBlank() ||
+        event.routeId != snapshot.candidateRouteId
+    ) {
+        return FailoverTransition(snapshot)
+    }
+    return FailoverTransition(
+        snapshot.copy(
+            state = FailoverState.Verifying,
+            currentRouteId = event.routeId,
+            lastSwitchAtEpochSeconds = event.nowEpochSeconds,
+        ),
+        listOf(FailoverAction(FailoverActionType.VerifyCandidate, event.routeId)),
+    )
+}
 
 private fun onVerifyPassed(
     snapshot: FailoverSnapshot,
     event: FailoverEvent.VerifyPassed,
-): FailoverTransition = FailoverTransition(
-    snapshot.copy(
-        state = FailoverState.Connected,
-        currentRouteId = event.routeId,
-        candidateRouteId = "",
-        previousKnownGoodRouteId = event.routeId,
-        consecutiveSoftFailures = 0,
-        hasHardFailure = false,
-    ),
-    listOf(FailoverAction(FailoverActionType.RecordKnownGood, event.routeId)),
-)
+): FailoverTransition {
+    val expectedRouteId = when (snapshot.state) {
+        FailoverState.Verifying -> snapshot.currentRouteId.ifBlank { snapshot.candidateRouteId }
+        FailoverState.Rollback -> snapshot.currentRouteId.ifBlank { snapshot.previousKnownGoodRouteId }
+        else -> return FailoverTransition(snapshot)
+    }
+    if (event.routeId.isBlank() || (expectedRouteId.isNotBlank() && event.routeId != expectedRouteId)) {
+        return FailoverTransition(snapshot)
+    }
+    return FailoverTransition(
+        snapshot.copy(
+            state = FailoverState.Connected,
+            currentRouteId = event.routeId,
+            candidateRouteId = "",
+            previousKnownGoodRouteId = event.routeId,
+            consecutiveSoftFailures = 0,
+            hasHardFailure = false,
+        ),
+        listOf(FailoverAction(FailoverActionType.RecordKnownGood, event.routeId)),
+    )
+}
 
 private fun onVerifyFailed(
     snapshot: FailoverSnapshot,
     event: FailoverEvent.VerifyFailed,
 ): FailoverTransition {
+    val expectedRouteId = when (snapshot.state) {
+        FailoverState.Verifying -> snapshot.candidateRouteId.ifBlank { snapshot.currentRouteId }
+        FailoverState.Switching -> snapshot.candidateRouteId
+        else -> return FailoverTransition(snapshot)
+    }
+    if (event.routeId.isBlank() || (expectedRouteId.isNotBlank() && event.routeId != expectedRouteId)) {
+        return FailoverTransition(snapshot)
+    }
     val quarantine = FailoverAction(FailoverActionType.Quarantine, event.routeId)
     if (snapshot.previousKnownGoodRouteId.isBlank()) {
         return FailoverTransition(
-            snapshot.copy(state = FailoverState.Offline),
+            snapshot.copy(
+                state = FailoverState.Offline,
+                currentRouteId = "",
+                candidateRouteId = "",
+                consecutiveSoftFailures = 0,
+                hasHardFailure = false,
+            ),
             listOf(quarantine),
         )
     }
     return FailoverTransition(
-        snapshot.copy(state = FailoverState.Rollback),
+        snapshot.copy(
+            state = FailoverState.Rollback,
+            currentRouteId = snapshot.previousKnownGoodRouteId,
+            candidateRouteId = "",
+            consecutiveSoftFailures = 0,
+            hasHardFailure = false,
+        ),
         listOf(
             quarantine,
             FailoverAction(FailoverActionType.Rollback, snapshot.previousKnownGoodRouteId),

@@ -38,6 +38,8 @@ if($env:YOKHAN_ROUTE_MANIFEST_ENABLED -notin @('true','1') -or
 }
 Push-Location $root
 try {
+    & (Join-Path $root 'tools\Invoke-GatesReleaseGate.ps1')
+    if($LASTEXITCODE -ne 0){throw 'GATES release gate failed.'}
     & .\gradlew.bat :app:assembleOssRelease --no-daemon --max-workers=1 --no-parallel '-Dorg.gradle.jvmargs=-Xmx1536m -Dfile.encoding=UTF-8' '-Pkotlin.compiler.execution.strategy=in-process'
     if($LASTEXITCODE -ne 0){throw 'Android release assembly failed.'}
     $sdk=if($env:ANDROID_HOME){$env:ANDROID_HOME}else{Join-Path $env:LOCALAPPDATA 'Android\Sdk'}

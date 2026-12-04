@@ -62,6 +62,22 @@
       "windowsPattern": "private fun logout",
       "androidAnchor": "app/src/main/java/com/yokhan/vpn/app/auth/YokhanKeycloakAuth.kt",
       "androidPattern": "fun signOut"
+    },
+    {
+      "id": "shared_access_screen",
+      "description": "Shared GatesAccessScreen account and access entry point rendered on both Windows and Android",
+      "windowsAnchor": "windows-app/src/main/kotlin/com/yokhan/vpn/windows/Main.kt",
+      "windowsPattern": "GatesAccessScreen",
+      "androidAnchor": "app/src/main/java/com/yokhan/vpn/app/ui/ConfigurationFragment.kt",
+      "androidPattern": "GatesAccessScreen"
+    },
+    {
+      "id": "honest_updater_contract",
+      "description": "Honest updater contract without fake auto-installs or lexical version comparison",
+      "windowsAnchor": "windows-app/src/main/kotlin/com/yokhan/vpn/windows/WindowsUpdateDistribution.kt",
+      "windowsPattern": "GATES_UPDATE_PAGE_OPENED",
+      "androidAnchor": "app/src/main/java/com/yokhan/vpn/app/update/YokhanAppUpdater.kt",
+      "androidPattern": "compareSemver"
     }
   ],
   "divergences": []
