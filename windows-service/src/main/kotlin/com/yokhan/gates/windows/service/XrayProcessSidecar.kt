@@ -90,6 +90,7 @@ internal object DefaultSidecarProcessFactory : SidecarProcessFactory {
             .redirectErrorStream(true)
             .redirectOutput(ProcessBuilder.Redirect.appendTo(logFile.toFile()))
             .start()
+        Win32ProcessJob.shared.attach(process)
         return object : SidecarProcessHandle {
             override val isAlive: Boolean get() = process.isAlive
 
@@ -109,7 +110,7 @@ internal class XrayProcessSidecar(
     private val processFactory: SidecarProcessFactory = DefaultSidecarProcessFactory,
     private val portIsFree: (Int) -> Boolean = ::isLoopbackPortFree,
     private val readinessProbe: (Int) -> Boolean = ::isLoopbackPortConnectable,
-    private val readinessTimeoutMillis: Long = READY_TIMEOUT_MILLIS,
+    private val readinessTimeoutMillis: Long = SIDECAR_READY_TIMEOUT_MILLIS,
 ) : XraySidecar {
     private val lock = Any()
     private val hashCache = ConcurrentHashMap<String, String>()
@@ -234,14 +235,7 @@ internal class XrayProcessSidecar(
     }
 
     private fun stopStaleProcesses() {
-        val expected = runCatching { paths.xrayExecutable.toAbsolutePath().normalize().toString() }.getOrNull() ?: return
-        ProcessHandle.allProcesses().forEach { handle ->
-            val command = runCatching { handle.info().command().orElse("") }.getOrDefault("")
-            if (command.equals(expected, ignoreCase = true) || command.equals(paths.xrayExecutable.toString(), ignoreCase = true)) {
-                runCatching { handle.destroy() }
-            }
-        }
-        Thread.sleep(STALE_STOP_WAIT_MILLIS)
+        stopStaleExecutableProcesses(paths.xrayExecutable)
     }
 
     private fun executableSha256(path: Path): String? = try {
@@ -326,8 +320,7 @@ private const val LOOPBACK = "127.0.0.1"
 private const val RUNTIME_CONFIG_FILE = "active.json"
 private const val LOG_FILE = "xray.log"
 internal const val MAX_LOG_BYTES = 5L * 1024 * 1024
-private const val READY_TIMEOUT_MILLIS = 6_000L
+internal const val SIDECAR_READY_TIMEOUT_MILLIS = 5_000L
 private const val READY_POLL_MILLIS = 100L
 private const val READY_PROBE_TIMEOUT_MILLIS = 250
 private const val STOP_TIMEOUT_MILLIS = 3_000L
-private const val STALE_STOP_WAIT_MILLIS = 1_000L

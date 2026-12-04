@@ -40,6 +40,7 @@ class WindowsRuntimeServiceManager(
     private val launcherPathProvider: () -> String? = ::currentLauncherPath,
     private val programFilesPath: String = System.getenv("ProgramFiles").orEmpty(),
     private val processRunner: (List<String>, File, Int) -> RuntimeCommandResult = ::runWindowsServiceManagerProcess,
+    private val pinnedWrapperSha256: String = PINNED_WINSW_SHA256,
 ) {
     /** Returns null when SCM could not establish whether the service exists. */
     internal fun presence(): Boolean? = runCatching {
@@ -126,7 +127,7 @@ class WindowsRuntimeServiceManager(
     private fun validatedAssets(): WindowsRuntimeServiceAssets? {
         val assets = currentAssets() ?: return null
         if (!assets.wrapper.isFile || !assets.jar.isFile || !assets.configuration.isFile) return null
-        if (sha256(assets.wrapper) != PINNED_WINSW_SHA256) return null
+        if (sha256(assets.wrapper) != pinnedWrapperSha256) return null
         return assets
     }
 
@@ -274,6 +275,7 @@ internal fun buildInstallScript(
             exit 0
         }
         ${ '$' }stage = 'restart_service'
+        Invoke-GatesNative 'sc.exe' @('failure', ${psSingleQuoted(GATES_SERVICE_NAME)}, 'reset=', '0', 'actions=', '""') | Out-Null
         Invoke-GatesNative 'sc.exe' @('stop', ${psSingleQuoted(GATES_SERVICE_NAME)}) | Out-Null
         try {
             (Get-Service -Name '${GATES_SERVICE_NAME}').WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
@@ -347,6 +349,7 @@ internal fun buildInstallScript(
     ${ '$' }stage = 'start_service'
     ${ '$' }winswExit = Invoke-GatesNative ${psSingleQuoted(assets.wrapper.absolutePath)} @('start')
     if (${ '$' }winswExit -ne 0) { throw 'winsw_start_failed' }
+    Invoke-GatesNative 'sc.exe' @('failure', ${psSingleQuoted(GATES_SERVICE_NAME)}, 'reset=', '3600', 'actions=', 'restart/10000') | Out-Null
     Write-Output 'GATES_SERVICE_STATE=start_requested'
     } catch {
         ${ '$' }failureCode = switch (${ '$' }stage) {

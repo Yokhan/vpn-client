@@ -20,9 +20,9 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * Some mobile networks silently drop the trailing segment of a split TLS
  * ClientHello while leaving TCP ESTABLISHED, stalling Xray's dial for 60s+.
- * This relay captures the initial ClientHello, serializes upstream dials
- * (avoiding SYN/ClientHello bursts), waits briefly for the first ServerHello
- * byte, and retries on a fresh local port if the handshake stalls.
+ * This relay captures the initial ClientHello, dials upstream concurrently
+ * without holding a global lock across network I/O, waits briefly for the
+ * first ServerHello byte, and retries on a fresh local port if the handshake stalls.
  */
 internal class XhttpEntryRelay(
     private val targetHost: String,
@@ -46,6 +46,7 @@ internal class XhttpEntryRelay(
         const val DEFAULT_CLIENT_HELLO_READ_TIMEOUT_MS = 2000
         private const val MAX_INITIAL_BYTES = 16 * 1024 + 5
         private const val PUMP_BUFFER_BYTES = 32 * 1024
+        private const val DNS_CACHE_TTL_MS = 30_000L
     }
 
     internal class InitialPayload(
@@ -63,6 +64,9 @@ internal class XhttpEntryRelay(
     private val resetGeneration = AtomicInteger(0)
     private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val dialLock = Any()
+    private var cachedTargetAddr: InetAddress? = null
+    private var cachedTargetAddrGen: Int = -1
+    private var cachedTargetAddrAtMs: Long = 0L
     private val threadSeq = AtomicInteger(0)
     private val executor: ExecutorService = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "xray-entry-relay-${threadSeq.incrementAndGet()}").apply {
@@ -86,7 +90,12 @@ internal class XhttpEntryRelay(
     }
 
     fun resetConnections() {
-        resetGeneration.incrementAndGet()
+        val nextGen = resetGeneration.incrementAndGet()
+        synchronized(dialLock) {
+            cachedTargetAddr = null
+            cachedTargetAddrGen = nextGen
+            cachedTargetAddrAtMs = 0L
+        }
         val snapshot = activeSockets.toList()
         for (socket in snapshot) {
             closeQuietly(socket)
@@ -171,64 +180,94 @@ internal class XhttpEntryRelay(
         return InitialPayload(buf, filled)
     }
 
+    private fun resolveTargetAddress(genAtAccept: Int, forceRefresh: Boolean = false): InetAddress? {
+        if (!forceRefresh) {
+            val now = System.currentTimeMillis()
+            synchronized(dialLock) {
+                val cached = cachedTargetAddr
+                if (
+                    cached != null &&
+                    cachedTargetAddrGen == genAtAccept &&
+                    now - cachedTargetAddrAtMs < DNS_CACHE_TTL_MS
+                ) {
+                    return cached
+                }
+            }
+        }
+        val resolved = try {
+            addressResolver(targetHost)
+        } catch (e: Exception) {
+            logger("entry relay DNS resolution failed for $targetHost: ${e.message ?: e.javaClass.simpleName}")
+            return null
+        }
+        synchronized(dialLock) {
+            if (resetGeneration.get() == genAtAccept) {
+                cachedTargetAddr = resolved
+                cachedTargetAddrGen = genAtAccept
+                cachedTargetAddrAtMs = System.currentTimeMillis()
+            }
+        }
+        return resolved
+    }
+
     private fun dialWithServerHelloRetry(
         local: Socket,
         initial: InitialPayload,
         genAtAccept: Int,
     ): EstablishedUpstream? {
-        synchronized(dialLock) {
+        if (closed.get() || local.isClosed || resetGeneration.get() != genAtAccept) {
+            return null
+        }
+        var targetAddr = resolveTargetAddress(genAtAccept) ?: return null
+        val firstResp = ByteArray(16 * 1024)
+        for (attempt in 1..maxAttempts) {
             if (closed.get() || local.isClosed || resetGeneration.get() != genAtAccept) {
                 return null
             }
-            val targetAddr = try {
-                addressResolver(targetHost)
-            } catch (e: Exception) {
-                logger("entry relay DNS resolution failed for $targetHost: ${e.message ?: e.javaClass.simpleName}")
+            val upstream = Socket()
+            registerSocket(upstream)
+            if (closed.get() || resetGeneration.get() != genAtAccept) {
+                closeQuietly(upstream)
                 return null
             }
-            val firstResp = ByteArray(16 * 1024)
-            for (attempt in 1..maxAttempts) {
-                if (closed.get() || local.isClosed || resetGeneration.get() != genAtAccept) {
-                    return null
-                }
-                val upstream = Socket()
-                registerSocket(upstream)
-                try {
-                    upstream.tcpNoDelay = true
-                    runCatching { socketBinder(upstream) }
-                    socketProtector(upstream)
-                    upstream.connect(InetSocketAddress(targetAddr, targetPort), connectTimeoutMs)
-                    val out = upstream.getOutputStream()
-                    out.write(initial.bytes, 0, initial.length)
-                    out.flush()
-                    upstream.soTimeout = serverHelloTimeoutMs
-                    val n = upstream.getInputStream().read(firstResp)
-                    if (n > 0) {
-                        upstream.soTimeout = 0
-                        if (attempt > 1) {
-                            logger("entry relay recovered on attempt $attempt/$maxAttempts")
-                        }
-                        return EstablishedUpstream(upstream, firstResp, n)
+            var shouldRefreshDns = false
+            try {
+                upstream.tcpNoDelay = true
+                runCatching { socketBinder(upstream) }
+                socketProtector(upstream)
+                upstream.connect(InetSocketAddress(targetAddr, targetPort), connectTimeoutMs)
+                val out = upstream.getOutputStream()
+                out.write(initial.bytes, 0, initial.length)
+                out.flush()
+                upstream.soTimeout = serverHelloTimeoutMs
+                val n = upstream.getInputStream().read(firstResp)
+                if (n > 0) {
+                    upstream.soTimeout = 0
+                    if (attempt > 1) {
+                        logger("entry relay recovered on attempt $attempt/$maxAttempts")
                     }
-                    logger("entry relay attempt $attempt/$maxAttempts got EOF before ServerHello")
-                } catch (_: SocketTimeoutException) {
-                    logger("entry relay attempt $attempt/$maxAttempts timed out waiting ServerHello")
-                } catch (e: IOException) {
-                    if (!closed.get() && resetGeneration.get() == genAtAccept) {
-                        logger("entry relay attempt $attempt/$maxAttempts failed: ${e.message ?: e.javaClass.simpleName}")
-                    }
-                } catch (t: Throwable) {
-                    closeQuietly(upstream)
-                    throw t
+                    return EstablishedUpstream(upstream, firstResp, n)
                 }
+                logger("entry relay attempt $attempt/$maxAttempts got EOF before ServerHello")
+            } catch (_: SocketTimeoutException) {
+                logger("entry relay attempt $attempt/$maxAttempts timed out waiting ServerHello")
+            } catch (e: IOException) {
+                shouldRefreshDns = true
+                if (!closed.get() && resetGeneration.get() == genAtAccept) {
+                    logger("entry relay attempt $attempt/$maxAttempts failed: ${e.message ?: e.javaClass.simpleName}")
+                }
+            } catch (t: Throwable) {
                 closeQuietly(upstream)
-                if (
-                    !closed.get() &&
-                    !local.isClosed &&
-                    resetGeneration.get() == genAtAccept &&
-                    attempt < maxAttempts &&
-                    retryDelayMs > 0L
-                ) {
+                throw t
+            }
+            closeQuietly(upstream)
+            if (
+                !closed.get() &&
+                !local.isClosed &&
+                resetGeneration.get() == genAtAccept &&
+                attempt < maxAttempts
+            ) {
+                if (retryDelayMs > 0L) {
                     try {
                         Thread.sleep(retryDelayMs)
                     } catch (_: InterruptedException) {
@@ -236,9 +275,12 @@ internal class XhttpEntryRelay(
                         return null
                     }
                 }
+                if (shouldRefreshDns) {
+                    targetAddr = resolveTargetAddress(genAtAccept, forceRefresh = true) ?: return null
+                }
             }
-            return null
         }
+        return null
     }
 
     private fun copyStream(

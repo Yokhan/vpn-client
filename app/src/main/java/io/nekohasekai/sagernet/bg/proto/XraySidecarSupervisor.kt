@@ -213,7 +213,14 @@ class XraySidecarSupervisor(
         val attempt = restarts.size + 1
         val backoff = backoffMillis(attempt)
         log("sidecar exited; restart $attempt/${policy.maxRestartsPerWindow} in ${backoff}ms")
-        sleeper(backoff)
+        try {
+            sleeper(backoff)
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            log("sidecar restart interrupted during backoff")
+            return
+        }
+        if (state != XraySidecarState.Running && state != XraySidecarState.Degraded) return
 
         val launched = try {
             launcher.launch(

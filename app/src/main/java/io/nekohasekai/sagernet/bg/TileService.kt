@@ -1,6 +1,7 @@
 package io.nekohasekai.sagernet.bg
 
 import android.graphics.drawable.Icon
+import android.os.Build
 import android.service.quicksettings.Tile
 import androidx.annotation.RequiresApi
 import io.nekohasekai.sagernet.R
@@ -25,9 +26,11 @@ class TileService : BaseTileService(), SagerConnection.Callback {
         updateTile(state, profileName)
 
     override fun onServiceConnected(service: ISagerNetService) {
-        updateTile(BaseService.State.values()[service.state], service.profileName)
-        if (tapPending) {
-            tapPending = false
+        val serviceState = BaseService.State.values().getOrElse(service.state) { BaseService.State.Stopped }
+        val shouldTriggerTap = tapPending
+        tapPending = false
+        updateTile(serviceState, service.profileName)
+        if (shouldTriggerTap) {
             onClick()
         }
     }
@@ -47,6 +50,7 @@ class TileService : BaseTileService(), SagerConnection.Callback {
     }
 
     override fun onStopListening() {
+        tapPending = false
         connection.disconnect(this)
         super.onStopListening()
     }
@@ -55,30 +59,59 @@ class TileService : BaseTileService(), SagerConnection.Callback {
         if (isLocked) unlockAndRun(this::toggle) else toggle()
     }
 
+    private fun updateTilePending() {
+        qsTile?.apply {
+            icon = iconBusy
+            state = Tile.STATE_UNAVAILABLE
+            label = getString(R.string.app_name)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                subtitle = getString(R.string.dashboard_state_connecting)
+            }
+            updateTile()
+        }
+    }
+
     private fun updateTile(serviceState: BaseService.State, profileName: String?) {
+        if (tapPending) {
+            updateTilePending()
+            return
+        }
         qsTile?.apply {
             label = null
             when (serviceState) {
-                BaseService.State.Idle -> error("serviceState")
+                BaseService.State.Idle,
+                BaseService.State.Stopped,
+                -> {
+                    icon = iconIdle
+                    state = Tile.STATE_INACTIVE
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        subtitle = null
+                    }
+                }
+
                 BaseService.State.Connecting -> {
                     icon = iconBusy
                     state = Tile.STATE_ACTIVE
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        subtitle = getString(R.string.dashboard_state_connecting)
+                    }
                 }
 
                 BaseService.State.Connected -> {
                     icon = iconConnected
                     label = profileName
                     state = Tile.STATE_ACTIVE
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        subtitle = null
+                    }
                 }
 
                 BaseService.State.Stopping -> {
                     icon = iconBusy
                     state = Tile.STATE_UNAVAILABLE
-                }
-
-                BaseService.State.Stopped -> {
-                    icon = iconIdle
-                    state = Tile.STATE_INACTIVE
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        subtitle = null
+                    }
                 }
             }
             label = label ?: getString(R.string.app_name)
@@ -88,12 +121,16 @@ class TileService : BaseTileService(), SagerConnection.Callback {
 
     private fun toggle() {
         val service = connection.service
-        if (service == null) tapPending =
-            true else BaseService.State.values()[service.state].let { state ->
-            when {
-                state.canStop -> SagerNet.stopServiceAsync()
-                state == BaseService.State.Stopped -> SagerNet.startServiceAsync()
-            }
+        if (service == null) {
+            tapPending = true
+            updateTilePending()
+            connection.connect(this, this)
+            return
+        }
+        val state = BaseService.State.values().getOrElse(service.state) { BaseService.State.Stopped }
+        when {
+            state.canStop -> SagerNet.stopServiceAsync()
+            state == BaseService.State.Stopped || state == BaseService.State.Idle -> SagerNet.startServiceAsync()
         }
     }
 }

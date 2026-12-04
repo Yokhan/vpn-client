@@ -52,7 +52,10 @@ internal fun windowsUiResultMessage(command: String, result: RuntimeCommandResul
         "import-sub" -> "Не удалось добавить подписку."
         "report-bug" -> "Не удалось отправить отчёт."
         "check-update" -> "Не удалось проверить обновления."
-        "update" -> "Не удалось загрузить обновление."
+        "update" -> when {
+            GATES_UPDATE_OPEN_FAILED in result.output -> "Не удалось открыть установщик обновления."
+            else -> "Не удалось загрузить обновление."
+        }
         "prepare-runtime" -> "Не удалось подготовить службу GATES."
         "connect" -> "Не удалось подключиться."
         "stop" -> "Не удалось отключиться."
@@ -90,7 +93,12 @@ internal fun windowsUiResultMessage(command: String, result: RuntimeCommandResul
             result.output.contains("No update") || result.output.contains("Update available: false") -> "Установлена последняя версия."
             else -> "Проверка обновлений завершена."
         }
-        "update" -> "Обновление загружено и запущено."
+        "update" -> when {
+            GATES_UPDATE_PAGE_OPENED in result.output -> "Открыта страница загрузки обновления."
+            GATES_UPDATE_DOWNLOADED_AND_LAUNCHED in result.output -> "Обновление загружено и запущено."
+            result.output.contains("No update") -> "Установлена последняя версия."
+            else -> "Обновление загружено и запущено."
+        }
         "prepare-runtime" -> "Служба GATES готова."
         "connect" -> "Подключено."
         "stop" -> "Отключено."
@@ -199,7 +207,7 @@ internal fun windowsUiFailureCode(command: String, result: RuntimeCommandResult)
         "gates_protection_service_unavailable" in detail -> "GATES_PROTECTION_SERVICE_UNAVAILABLE"
         "gates_protection_not_armed" in detail -> "GATES_PROTECTION_NOT_ARMED"
         "gates_protection_not_disarmed" in detail -> "GATES_PROTECTION_NOT_DISARMED"
-        command == "prepare-runtime" || "runtime-helper-connect exit=" in detail -> "GATES_SERVICE_SETUP"
+        command == "prepare-runtime" || "gates_setup_stage=" in detail || "runtime-helper-connect exit=" in detail -> "GATES_SERVICE_SETUP"
         command == "connect" -> "GATES_CONNECT_FAILED"
         else -> "GATES_COMMAND_FAILED"
     }

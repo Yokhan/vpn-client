@@ -33,11 +33,73 @@ class WindowsUpdateDistributionTest {
         )
 
         assertEquals(0, result.exitCode)
+        assertTrue(result.output.contains(GATES_UPDATE_PAGE_OPENED))
         assertTrue(result.output.contains("No installer was downloaded or opened"))
+        assertEquals("Открыта страница загрузки обновления.", windowsUiResultMessage("update", result))
         assertEquals(1, pageOpens)
         assertEquals(0, downloads)
         assertEquals(0, verificationCalls)
         assertEquals(0, installerOpens)
+    }
+
+    @Test
+    fun missingSignerFailsWhenDownloadPageCannotBeOpened() {
+        val result = deliverWindowsUpdate(
+            expectedSigner = null,
+            downloadPageUrl = DOWNLOAD_PAGE,
+            releaseUrl = "https://releases.example.test/latest",
+            assetName = "GATES-1.7.0.msi",
+            assetUrl = "https://releases.example.test/GATES-1.7.0.msi",
+            openPage = { false },
+            downloadAsset = { _, _ -> error("unsigned path must not download") },
+            verifySignature = { error("unsigned path must not verify") },
+            openInstaller = { error("unsigned path must not open installer") },
+            latestVersion = "1.7.0",
+        )
+
+        assertEquals(1, result.exitCode)
+        assertTrue(result.output.contains(GATES_UPDATE_OPEN_FAILED))
+        assertEquals("Не удалось открыть установщик обновления.", windowsUiResultMessage("update", result))
+    }
+
+    @Test
+    fun signedInstallerDownloadDistinguishesLaunchedFromOpenFailure() {
+        val target = Files.createTempFile("gates-update-signed-", ".msi").toFile()
+        try {
+            val launched = deliverWindowsUpdate(
+                expectedSigner = "A".repeat(40),
+                downloadPageUrl = DOWNLOAD_PAGE,
+                releaseUrl = "https://releases.example.test/latest",
+                assetName = target.name,
+                assetUrl = "https://releases.example.test/${target.name}",
+                openPage = { error("signed path must not open manual page") },
+                downloadAsset = { _, _ -> target },
+                verifySignature = { RuntimeCommandResult(0, "verified") },
+                openInstaller = { true },
+                latestVersion = "1.10.3",
+            )
+            assertEquals(0, launched.exitCode)
+            assertTrue(launched.output.contains(GATES_UPDATE_DOWNLOADED_AND_LAUNCHED))
+            assertEquals("Обновление загружено и запущено.", windowsUiResultMessage("update", launched))
+
+            val openFailed = deliverWindowsUpdate(
+                expectedSigner = "A".repeat(40),
+                downloadPageUrl = DOWNLOAD_PAGE,
+                releaseUrl = "https://releases.example.test/latest",
+                assetName = target.name,
+                assetUrl = "https://releases.example.test/${target.name}",
+                openPage = { error("signed path must not open manual page") },
+                downloadAsset = { _, _ -> target },
+                verifySignature = { RuntimeCommandResult(0, "verified") },
+                openInstaller = { false },
+                latestVersion = "1.10.3",
+            )
+            assertEquals(1, openFailed.exitCode)
+            assertTrue(openFailed.output.contains(GATES_UPDATE_OPEN_FAILED))
+            assertEquals("Не удалось открыть установщик обновления.", windowsUiResultMessage("update", openFailed))
+        } finally {
+            target.delete()
+        }
     }
 
     @Test

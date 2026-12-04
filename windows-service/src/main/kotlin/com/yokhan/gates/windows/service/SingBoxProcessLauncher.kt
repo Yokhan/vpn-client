@@ -14,6 +14,7 @@ class SingBoxProcessLauncher(
     private val protectionAlias: String? = null,
     private val serviceProcessExecutablePath: String? = null,
     private val sidecar: XraySidecar = DisabledXraySidecar,
+    private val processJob: ProcessJob = Win32ProcessJob.shared,
 ): TunnelLauncher {
 
     override fun coreExecutablePath(): String = paths.runtimeExecutable.toString()
@@ -32,6 +33,7 @@ class SingBoxProcessLauncher(
         try {
             Files.writeString(candidate, runtimeConfigText(config), StandardCharsets.UTF_8)
             val process = preflightProcessBuilder(paths.runtimeExecutable, candidate).start()
+            processJob.attach(process)
             var cleanupAttempted = false
             try {
                 val completed = process.waitFor(PREFLIGHT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -66,6 +68,7 @@ class SingBoxProcessLauncher(
         val runtimeConfig = paths.dataDirectory.resolve(RUNTIME_CONFIG_FILE)
         Files.writeString(runtimeConfig, runtimeConfigText(config), StandardCharsets.UTF_8)
         rotateSingBoxLog(paths.logFile)
+        stopStaleSingBoxProcesses()
         val sidecarSpec = config.sidecar
         if (sidecarSpec != null) {
             when (val result = sidecar.start(sidecarSpec)) {
@@ -89,6 +92,7 @@ class SingBoxProcessLauncher(
             sidecar.stop()
             throw failure
         }
+        processJob.attach(process)
         return XhttpTunnelChild(
             tunnel = ProcessTunnelChild(process),
             sidecar = if (sidecarSpec != null) sidecar else null,
@@ -189,6 +193,10 @@ class SingBoxProcessLauncher(
             val previous = logFile.resolveSibling("service.previous.log")
             Files.move(logFile, previous, REPLACE_EXISTING)
         }
+    }
+
+    private fun stopStaleSingBoxProcesses() {
+        stopStaleExecutableProcesses(paths.runtimeExecutable)
     }
 
     private fun persistedConfigJson(config: ValidatedSingBoxConfig): String {
@@ -305,6 +313,7 @@ internal fun remainingBudgetNanos(startedAt: Long, budgetNanos: Long, now: Long)
     return if (elapsed < 0L || elapsed >= budgetNanos) 0L else budgetNanos - elapsed
 }
 
-private const val PREFLIGHT_TIMEOUT_SECONDS = 15L
-private const val PREFLIGHT_CLEANUP_TIMEOUT_MILLIS = 1_000L
+internal const val PREFLIGHT_TIMEOUT_SECONDS = 6L
+internal const val PREFLIGHT_TIMEOUT_MILLIS = PREFLIGHT_TIMEOUT_SECONDS * 1_000L
+internal const val PREFLIGHT_CLEANUP_TIMEOUT_MILLIS = 1_000L
 private const val RUNTIME_CONFIG_FILE = "runtime-config.json"

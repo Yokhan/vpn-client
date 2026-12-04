@@ -81,6 +81,7 @@ internal data class WindowsLiveRuntimeSnapshot(
     val protectionState: WindowsProtectionState,
     val tunnelPid: Long? = null,
     val startedAtEpochMillis: Long? = null,
+    val serviceHealthy: Boolean = false,
 )
 
 data class WindowsSessionState(
@@ -3101,6 +3102,71 @@ class WindowsRuntimeController(
         )
     }
 
+    internal fun disableSystemProxyIfNeeded(): RuntimeCommandResult {
+        val config = readConfig()
+        if (!config.restoreSystemProxyOnStop) {
+            return RuntimeCommandResult(0, "Windows system proxy restore on stop is disabled.")
+        }
+        return disableSystemProxy()
+    }
+
+    /**
+     * Stops any local standalone/proxy sing-box runtime (without stopping the per-machine
+     * GatesVpn TUN service or prompting UAC) and restores Windows System Proxy when
+     * restoreSystemProxyOnStop is enabled.
+     */
+    @Synchronized
+    internal fun shutdownLocalRuntimeOnAppExit(timeoutMillis: Long = 5_000L): RuntimeCommandResult {
+        val config = readConfig()
+        val outputs = mutableListOf<String>()
+        var exitCode = 0
+
+        val customStop = stopLocalRuntime
+        if (customStop != null) {
+            val local = runCatching { customStop(config) }
+                .getOrElse { RuntimeCommandResult(1, "Local runtime stop failed: ${it.message}") }
+            if (local.exitCode != 0) exitCode = local.exitCode
+            if (local.output.isNotBlank()) outputs += local.output
+        } else {
+            val processId = managedProcessId()
+            val process = managedProcess()
+            val runningMode = runningRuntimeModeSummary()
+            if (isManagedProcessRunning(processId, process) && runningMode != "tun") {
+                val waitSliceMs = (timeoutMillis / 2L).coerceIn(500L, 2_500L)
+                runCatching {
+                    if (process?.isAlive == true) {
+                        process.destroy()
+                        runCatching { process.onExit().get(waitSliceMs, TimeUnit.MILLISECONDS) }
+                        if (process.isAlive) {
+                            process.destroyForcibly()
+                            runCatching { process.onExit().get(waitSliceMs, TimeUnit.MILLISECONDS) }
+                        }
+                    } else if (processId != null) {
+                        stopWindowsProcess(processId)
+                    }
+                }
+                if (!isManagedProcessRunning(processId, process)) {
+                    clearRuntimeProcessState()
+                    outputs += "Stopped local runtime. PID ${processId ?: "unknown"}"
+                } else {
+                    exitCode = 1
+                    outputs += "Failed to stop local runtime. PID ${processId ?: "unknown"}"
+                }
+            } else if (!isManagedProcessRunning(processId, process)) {
+                clearRuntimeProcessState()
+            }
+        }
+
+        val proxyRestore = runCatching { disableSystemProxyIfNeeded() }
+            .getOrElse { RuntimeCommandResult(1, "System proxy restore failed: ${it.message}") }
+        if (proxyRestore.exitCode != 0 && exitCode == 0) {
+            exitCode = proxyRestore.exitCode
+        }
+        if (proxyRestore.output.isNotBlank()) outputs += proxyRestore.output
+
+        return RuntimeCommandResult(exitCode, outputs.joinToString("\n").trim())
+    }
+
     private fun status(): RuntimeCommandResult {
         val config = readConfig()
         val processId = managedProcessId()
@@ -3194,6 +3260,7 @@ class WindowsRuntimeController(
             protectionState = protection,
             tunnelPid = if (localRunning) processId else null,
             startedAtEpochMillis = startedAt,
+            serviceHealthy = serviceHealth.exitCode == 0,
         )
     }
 

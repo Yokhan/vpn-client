@@ -68,7 +68,6 @@ internal class NativeWfpGuardBackend(
         require(verifiedTunLuid > 0) { "TUN interface LUID must be positive" }
         val current = checkNotNull(policy) { "armBlocked must be called before permitting tunnel traffic" }
         val plan = WfpPolicyPlanner.plan(current.copy(verifiedTunLuid = verifiedTunLuid))
-        policy = current.copy(verifiedTunLuid = null)
         api().replaceDynamicRules(plan.filterNot(WfpRulePlan::persistent))
         policy = current.copy(verifiedTunLuid = verifiedTunLuid)
     }
@@ -77,8 +76,8 @@ internal class NativeWfpGuardBackend(
     override fun block() {
         val current = checkNotNull(policy) { "armBlocked must be called before blocking" }
         val plan = WfpPolicyPlanner.plan(current.copy(verifiedTunLuid = null), includeTunnelPermit = false)
-        policy = current.copy(verifiedTunLuid = null)
         api().replaceDynamicRules(plan.filterNot(WfpRulePlan::persistent))
+        policy = current.copy(verifiedTunLuid = null)
     }
 
     @Synchronized
@@ -109,13 +108,88 @@ internal class NativeWfpGuardBackend(
     }
 }
 
+internal data class DynamicRuleDelta(
+    val toAdd: List<WfpRulePlan>,
+    val toDelete: Set<UUID>,
+)
+
+internal fun computeDynamicRuleDelta(
+    existingKeys: Set<UUID>,
+    desiredRules: List<WfpRulePlan>,
+): DynamicRuleDelta {
+    val desiredByKey = desiredRules.associateBy(WfpRulePlan::key)
+    val toAdd = desiredRules.filter { it.key !in existingKeys }
+    val toDelete = existingKeys - desiredByKey.keys
+    return DynamicRuleDelta(toAdd = toAdd, toDelete = toDelete)
+}
+
+internal class AtomicDynamicRuleSession<S : Any>(
+    private val openSession: () -> S,
+    private val closeSession: (S) -> Unit,
+    private val inTransaction: (S, () -> Unit) -> Unit,
+    private val addRule: (S, WfpRulePlan) -> Unit,
+    private val deleteRuleByKey: (S, UUID) -> Unit,
+) {
+    private var session: S? = null
+    private var installedKeys: Set<UUID> = emptySet()
+
+    fun replace(rules: List<WfpRulePlan>) {
+        if (rules.isEmpty()) {
+            clear()
+            return
+        }
+        val desiredKeys = rules.mapTo(mutableSetOf(), WfpRulePlan::key)
+        val existing = session
+        if (existing == null) {
+            val created = openSession()
+            try {
+                inTransaction(created) {
+                    rules.forEach { addRule(created, it) }
+                }
+            } catch (failure: Throwable) {
+                runCatching { closeSession(created) }
+                throw failure
+            }
+            session = created
+            installedKeys = desiredKeys
+            return
+        }
+        val delta = computeDynamicRuleDelta(installedKeys, rules)
+        if (delta.toAdd.isEmpty() && delta.toDelete.isEmpty()) return
+        inTransaction(existing) {
+            // Add new dynamic rules before removing stale ones inside one WFP transaction
+            // so the kernel commit is atomic and never leaves an unprotected or drop gap.
+            delta.toAdd.forEach { addRule(existing, it) }
+            delta.toDelete.forEach { deleteRuleByKey(existing, it) }
+        }
+        installedKeys = desiredKeys
+    }
+
+    fun clear() {
+        val existing = session ?: return
+        session = null
+        installedKeys = emptySet()
+        closeSession(existing)
+    }
+
+    internal fun activeKeys(): Set<UUID> = installedKeys
+}
+
 private class NativeWfpApi : WfpApi {
     private val providerKey = UUID.fromString("3b15f201-f8e2-4ea1-90d1-43ef03910721")
     private val sublayerKey = UUID.fromString("3b15f202-f8e2-4ea1-90d1-43ef03910721")
     private val wfp by lazy { Native.load("Fwpuclnt", WfpFunctions::class.java) }
     private val advapi by lazy { Native.load("Advapi32", SecurityFunctions::class.java) }
     private val kernel32 by lazy { Native.load("Kernel32", KernelFunctions::class.java) }
-    private var dynamicEngine: Pointer? = null
+    private val dynamicSession = AtomicDynamicRuleSession<Pointer>(
+        openSession = { openEngine(dynamic = true) },
+        closeSession = ::closeEngine,
+        inTransaction = ::transaction,
+        addRule = { engine, plan -> addFilter(engine, plan, persistent = false) },
+        deleteRuleByKey = { engine, key ->
+            checkStatus(wfp.FwpmFilterDeleteByKey0(engine, WfpGuid(key)), "FwpmFilterDeleteByKey0")
+        },
+    )
 
     override fun replacePersistentRules(rules: List<WfpRulePlan>) {
         withEngine(dynamic = false) { engine ->
@@ -132,24 +206,11 @@ private class NativeWfpApi : WfpApi {
     }
 
     override fun replaceDynamicRules(rules: List<WfpRulePlan>) {
-        removeDynamicRules()
-        if (rules.isEmpty()) return
-        val session = openEngine(dynamic = true)
-        dynamicEngine = session
-        try {
-            transaction(session) {
-                rules.forEach { addFilter(session, it, persistent = false) }
-            }
-        } catch (failure: Throwable) {
-            closeEngine(session)
-            dynamicEngine = null
-            throw failure
-        }
+        dynamicSession.replace(rules)
     }
 
     override fun removeDynamicRules() {
-        dynamicEngine?.let(::closeEngine)
-        dynamicEngine = null
+        dynamicSession.clear()
     }
 
     override fun removeOwnedPersistentRules() {

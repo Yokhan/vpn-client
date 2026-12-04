@@ -42,12 +42,15 @@ abstract class BoxInstance(
     private var xhttpEntryRelay: XhttpEntryRelay? = null
     private var activeXraySpec: io.nekohasekai.sagernet.fmt.xray.XrayRouteSpec? = null
     private var activeXrayConfigDir: File? = null
+    @Volatile
+    private var xrayWatchdogJob: Job? = null
     private val xrayLifecycleLock = Any()
     private val xrayClosed = java.util.concurrent.atomic.AtomicBoolean(false)
 
     companion object {
         private const val XHTTP_SIDECAR_PORT = 28080
         private const val XHTTP_MAPPING_PORT = 28081
+        private const val XRAY_WATCHDOG_INTERVAL_MS = 2_000L
 
         internal fun allocateLoopbackPortPair(): Pair<Int, Int> {
             val loopback = java.net.InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
@@ -80,14 +83,25 @@ abstract class BoxInstance(
      * Failing to start the child fails the connection instead of silently falling back.
      */
     protected fun startXhttpSidecarIfNeeded(
-        sidecarPort: Int = XHTTP_SIDECAR_PORT,
-        mappingPort: Int = XHTTP_MAPPING_PORT,
+        sidecarPort: Int = 0,
+        mappingPort: Int = 0,
         configDir: File = File(SagerNet.application.cacheDir, "xray-sidecar"),
     ) {
+        if (XhttpSidecarBridge.entryHost(config.config) == null) return
+        val (resolvedSidecarPort, resolvedMappingPort) = if (sidecarPort > 0 && mappingPort > 0) {
+            sidecarPort to mappingPort
+        } else {
+            runCatching {
+                allocateLoopbackPortPair()
+            }.getOrElse { error ->
+                Logs.w("Failed to allocate dynamic XHTTP loopback ports, falling back to defaults", error)
+                XHTTP_SIDECAR_PORT to XHTTP_MAPPING_PORT
+            }
+        }
         val plan = XhttpSidecarBridge.build(
             config.config,
-            sidecarPort,
-            mappingPort,
+            resolvedSidecarPort,
+            resolvedMappingPort,
         ) ?: return
         val supervisor = XraySidecarPlatform.createSupervisor(
             logger = { line ->
@@ -140,6 +154,7 @@ abstract class BoxInstance(
                         activeXraySpec = effectiveSpec
                         activeXrayConfigDir = configDir
                         config.config = plan.configJson
+                        startXrayWatchdogLocked(supervisor)
                     }
                 }
             }
@@ -155,6 +170,34 @@ abstract class BoxInstance(
         }
     }
 
+    private fun startXrayWatchdogLocked(supervisor: XraySidecarSupervisor) {
+        xrayWatchdogJob?.cancel()
+        xrayWatchdogJob = runOnIoDispatcher {
+            while (isActive && !xrayClosed.get()) {
+                delay(XRAY_WATCHDOG_INTERVAL_MS)
+                if (!isActive || xrayClosed.get()) break
+                val healthState = runInterruptible {
+                    synchronized(xrayLifecycleLock) {
+                        if (xrayClosed.get() || xraySidecar !== supervisor) {
+                            return@synchronized XraySidecarState.Stopped
+                        }
+                        supervisor.tick(System.currentTimeMillis())
+                        supervisor.health().state
+                    }
+                }
+                if (healthState == XraySidecarState.Failed || healthState == XraySidecarState.Stopped) {
+                    if (!xrayClosed.get()) {
+                        Logs.w(
+                            "[xhttp] sidecar watchdog stopping: state=$healthState " +
+                                "detail=${supervisor.health().lastFailure?.detail}",
+                        )
+                    }
+                    break
+                }
+            }
+        }
+    }
+
     fun restartXhttpSidecarOnNetworkChange() {
         synchronized(xrayLifecycleLock) {
             if (xrayClosed.get()) return
@@ -167,6 +210,7 @@ abstract class BoxInstance(
             if (xrayClosed.get()) return
             when (val result = supervisor.start(spec, configDir)) {
                 is XrayStartResult.Ready -> {
+                    startXrayWatchdogLocked(supervisor)
                     Logs.d("[xhttp] sidecar restarted cleanly after network change")
                 }
 
@@ -342,6 +386,8 @@ abstract class BoxInstance(
         cacheFiles.removeAll { it.delete(); true }
 
         xrayClosed.set(true)
+        xrayWatchdogJob?.cancel()
+        xrayWatchdogJob = null
         synchronized(xrayLifecycleLock) {
             xhttpEntryRelay?.close()
             xhttpEntryRelay = null

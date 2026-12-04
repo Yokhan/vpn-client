@@ -7,34 +7,49 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketException
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val LOOPBACK_ADDRESS = "127.0.0.1"
 private const val CLIENT_READ_TIMEOUT_MILLIS = 5_000
-private const val CONTROL_WORKER_COUNT = 4
-private const val CONTROL_QUEUE_CAPACITY = 16
+internal const val CONTROL_BACKLOG = 32
+private const val CONTROL_WORKER_COUNT = 8
+private const val CONTROL_QUEUE_CAPACITY = 32
 
 class SerializedServiceHandler(
     private val supervisor: SerializedTunnelSupervisor,
     private val expectedControlToken: String,
 ) {
-    private val lock = Any()
+    private val mutationLock = Any()
 
     internal fun controlTokenForHandshake(): String = expectedControlToken
 
-    fun handle(frame: String, clientNonce: String, serverNonce: String): String = synchronized(lock) {
-        when (val parsed = ServiceProtocolParser.parse(frame)) {
-            is ProtocolParseResult.Rejected -> errorResponse(parsed.error.code.name)
-            is ProtocolParseResult.Accepted -> if (isAuthorized(parsed.request.authProof, clientNonce, serverNonce)) {
-                handleRequest(parsed.request)
-            } else {
-                errorResponse("UNAUTHORIZED")
-            }
+    fun handle(frame: String, clientNonce: String, serverNonce: String): String {
+        val parsed = when (val result = ServiceProtocolParser.parse(frame)) {
+            is ProtocolParseResult.Rejected -> return errorResponse(result.error.code.name)
+            is ProtocolParseResult.Accepted -> result.request
+        }
+        if (!isAuthorized(parsed.authProof, clientNonce, serverNonce)) {
+            return errorResponse("UNAUTHORIZED")
+        }
+        return when (parsed) {
+            // Fast read-only queries bypass mutation serialization so status polling
+            // never blocks behind a slow tunnel start/stop or preflight check.
+            is StatusRequest -> successResponse(supervisor.state().name)
+            is ConfigDigestRequest -> successResponse(supervisor.configurationDigest() ?: "NONE")
+            is ProtectionStatusRequest -> successResponse(supervisor.protectionStatus().name)
+            is StartTunnelRequest,
+            is StopRequest,
+            is ArmProtectionRequest,
+            is DisarmProtectionRequest,
+            -> synchronized(mutationLock) { handleMutatingRequest(parsed) }
         }
     }
 
@@ -44,14 +59,14 @@ class SerializedServiceHandler(
             authProof,
         )
 
-    private fun handleRequest(request: ServiceRequest): String = when (request) {
+    private fun handleMutatingRequest(request: ServiceRequest): String = when (request) {
         is StartTunnelRequest -> handleStart(request)
         is StopRequest -> handleStop()
+        is ArmProtectionRequest -> handleArmProtection(request)
+        is DisarmProtectionRequest -> handleDisarmProtection()
         is StatusRequest -> successResponse(supervisor.state().name)
         is ConfigDigestRequest -> successResponse(supervisor.configurationDigest() ?: "NONE")
         is ProtectionStatusRequest -> successResponse(supervisor.protectionStatus().name)
-        is ArmProtectionRequest -> handleArmProtection(request)
-        is DisarmProtectionRequest -> handleDisarmProtection()
     }
 
     private fun handleArmProtection(request: ArmProtectionRequest): String {
@@ -121,21 +136,45 @@ class SerializedServiceHandler(
 
 class LoopbackControlServer(
     private val handler: SerializedServiceHandler,
+    private val port: Int = CONTROL_PORT,
+    private val backlog: Int = CONTROL_BACKLOG,
 ) : AutoCloseable {
+    @Volatile
     private var serverSocket: ServerSocket? = null
+    private val boundPort = AtomicInteger(-1)
+    private val boundLatch = CountDownLatch(1)
+    private val workerCounter = AtomicInteger(0)
     private val executor = ThreadPoolExecutor(
         CONTROL_WORKER_COUNT,
         CONTROL_WORKER_COUNT,
         0L,
         TimeUnit.MILLISECONDS,
         ArrayBlockingQueue(CONTROL_QUEUE_CAPACITY),
-    )
+    ) { task ->
+        Thread(task, "gates-control-worker-${workerCounter.incrementAndGet()}").apply { isDaemon = true }
+    }
+
+    internal fun awaitBoundPort(timeoutMillis: Long = 5_000L): Int {
+        check(boundLatch.await(timeoutMillis, TimeUnit.MILLISECONDS)) {
+            "LoopbackControlServer did not bind within ${timeoutMillis}ms"
+        }
+        val resolved = boundPort.get()
+        check(resolved > 0) { "LoopbackControlServer failed to bind" }
+        return resolved
+    }
 
     fun runForever() {
-        ServerSocket(CONTROL_PORT, 1, InetAddress.getByName(LOOPBACK_ADDRESS)).use { socket ->
+        ServerSocket(port, backlog, InetAddress.getByName(LOOPBACK_ADDRESS)).use { socket ->
             serverSocket = socket
+            boundPort.set(socket.localPort)
+            boundLatch.countDown()
             while (!socket.isClosed) {
-                val client = socket.accept()
+                val client = try {
+                    socket.accept()
+                } catch (error: SocketException) {
+                    if (socket.isClosed) break
+                    throw error
+                }
                 runCatching { executor.execute { client.use(::handleClient) } }
                     .onFailure { client.close() }
             }
@@ -143,7 +182,8 @@ class LoopbackControlServer(
     }
 
     override fun close() {
-        serverSocket?.close()
+        boundLatch.countDown()
+        runCatching { serverSocket?.close() }
         executor.shutdownNow()
     }
 

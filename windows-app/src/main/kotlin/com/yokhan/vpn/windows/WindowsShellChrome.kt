@@ -918,6 +918,7 @@ internal fun GatesDesktopSidebar(
     onSelect: (String) -> Unit,
     onToggleConnection: () -> Unit,
     onOpenAccess: () -> Unit,
+    onOpenUpdates: () -> Unit = { onSelect("settings") },
     modifier: Modifier = Modifier,
 ) {
     Row(modifier = modifier.fillMaxHeight()) {
@@ -1025,25 +1026,35 @@ internal fun GatesDesktopSidebar(
                     modifier = Modifier.fillMaxWidth().testTag("sidebar.toggle_tunnel"),
                 )
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(YokhanRadius.Small))
-                        .clickable(role = Role.Button, onClick = onOpenAccess)
-                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(
-                        text = accountLabel.ifBlank { "Аккаунт и подписка" },
-                        color = colors.secondary,
-                        fontFamily = typography.text,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(YokhanRadius.Small))
+                            .clickable(role = Role.Button, onClick = onOpenAccess)
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = accountLabel.ifBlank { "Аккаунт и подписка" },
+                            color = colors.secondary,
+                            fontFamily = typography.text,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     if (updateAvailable) {
-                        YokhanStatusPill("ОБНОВА", true, colors, typography)
+                        Box(
+                            modifier = Modifier
+                                .testTag("sidebar.update_badge")
+                                .clip(RoundedCornerShape(YokhanRadius.Pill))
+                                .clickable(role = Role.Button, onClick = onOpenUpdates),
+                        ) {
+                            YokhanStatusPill("ОБНОВА", true, colors, typography)
+                        }
                     }
                 }
             }

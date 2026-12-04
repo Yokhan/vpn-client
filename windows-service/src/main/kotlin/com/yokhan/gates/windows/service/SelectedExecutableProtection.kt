@@ -11,6 +11,7 @@ import com.sun.jna.ptr.PointerByReference
 import com.sun.jna.win32.StdCallLibrary
 import com.yokhan.gates.windows.service.wfp.WfpGuardBackend
 import com.yokhan.gates.windows.service.wfp.WfpAction
+import com.yokhan.gates.windows.service.wfp.WfpAleLayer
 import com.yokhan.gates.windows.service.wfp.WfpPolicy
 import com.yokhan.gates.windows.service.wfp.WfpPolicyPlanner
 import com.yokhan.gates.windows.service.wfp.WfpScope
@@ -127,10 +128,19 @@ class WfpSelectedAppProtection(
         val rules = backend().inspect().rules
         val policy = currentPolicy
         if (policy == null) {
-            when {
-                rules.any { it.persistent && it.action == WfpAction.BLOCK } -> ProtectionStatus.BLOCKED
-                rules.isEmpty() -> ProtectionStatus.DISABLED
-                else -> ProtectionStatus.ERROR
+            if (rules.isEmpty()) {
+                ProtectionStatus.DISABLED
+            } else {
+                val persistentBlocks = rules.filter { it.persistent && it.action == WfpAction.BLOCK }
+                val hasUnexpectedRules = persistentBlocks.size != rules.size
+                val blockedLayers = persistentBlocks.mapTo(mutableSetOf()) { it.layer }
+                val hasCompleteOutboundBlocks = WfpAleLayer.AUTH_CONNECT_V4 in blockedLayers &&
+                    WfpAleLayer.AUTH_CONNECT_V6 in blockedLayers
+                if (!hasUnexpectedRules && hasCompleteOutboundBlocks) {
+                    ProtectionStatus.BLOCKED
+                } else {
+                    ProtectionStatus.ERROR
+                }
             }
         } else {
             val expectedPersistent = WfpPolicyPlanner.plan(policy, includeTunnelPermit = false)

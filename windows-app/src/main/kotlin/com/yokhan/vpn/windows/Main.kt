@@ -102,6 +102,7 @@ import java.awt.event.WindowEvent
 import java.awt.event.WindowFocusListener
 import java.io.File
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.RootPaneContainer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -112,6 +113,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 
 private val AppWidth = 430.dp
 private val AppHeight = 820.dp
@@ -190,6 +192,21 @@ fun main(args: Array<String>) {
             val trayActions = remember { Channel<String>(Channel.UNLIMITED) }
             var trayRef by remember { mutableStateOf<NativeTray?>(null) }
             var ownerWindowRef by remember { mutableStateOf<AwtWindow?>(null) }
+            val sharedController = remember(qa) { if (qa == null) WindowsRuntimeController() else null }
+            val appExiting = remember { AtomicBoolean(false) }
+            val requestCleanExit: () -> Unit = {
+                if (qa != null || sharedController == null) {
+                    exitApplication()
+                } else if (appExiting.compareAndSet(false, true)) {
+                    windowVisible = false
+                    trayRef?.uninstall()
+                    runBoundedAppExitCleanup(
+                        timeoutMillis = 5_000L,
+                        cleanup = { sharedController.shutdownLocalRuntimeOnAppExit(timeoutMillis = 4_500L) },
+                        onComplete = { EventQueue.invokeLater { exitApplication() } },
+                    )
+                }
+            }
 
             LaunchedEffect(singleInstanceGuard) {
                 singleInstanceGuard?.onActivateRequest = {
@@ -245,6 +262,7 @@ fun main(args: Array<String>) {
                                     }
                                     win.isVisible = true
                                     win.toFront()
+                                    win.requestFocus()
                                 }
                             }
                         },
@@ -253,8 +271,11 @@ fun main(args: Array<String>) {
                         onSelectRoute = { routeTag -> trayActions.trySend("select-route:$routeTag") },
                         onToggleRuBypass = { trayActions.trySend("toggle-ru-bypass") },
                         onHideToTray = { windowVisible = false },
-                        onQuit = { exitApplication() },
-                    ).also { it.install() }
+                        onQuit = { requestCleanExit() },
+                    ).also {
+                        it.updateWindowVisibility(windowVisible)
+                        it.install()
+                    }
                 } else {
                     null
                 }
@@ -265,13 +286,17 @@ fun main(args: Array<String>) {
                 }
             }
 
+            LaunchedEffect(windowVisible, trayRef) {
+                trayRef?.updateWindowVisibility(windowVisible)
+            }
+
             Window(
                 visible = windowVisible,
                 onCloseRequest = {
                     if (trayEnabled && (trayRef?.isInstalled() == true || NativeTray.isSupported())) {
                         windowVisible = false
                     } else {
-                        exitApplication()
+                        requestCleanExit()
                     }
                 },
                 title = when {
@@ -294,14 +319,17 @@ fun main(args: Array<String>) {
                     ownerWindow = window,
                     qa = qa,
                     launchedFromAutostart = launchedFromAutostart,
+                    controllerOverride = sharedController,
                     trayActions = if (trayEnabled) trayActions else null,
-                    onTrayStateChanged = { connected, routeLabel, routeTag, routes, ruBypass ->
+                    onTrayStateChanged = { connected, routeLabel, routeTag, routes, ruBypass, serviceRunning ->
                         trayRef?.updateState(
                             connected = connected,
                             activeRouteLabel = routeLabel,
                             activeRouteTag = routeTag,
                             routes = routes,
                             enableRuBypass = ruBypass,
+                            windowVisible = windowVisible,
+                            serviceRunning = serviceRunning,
                         )
                     },
                 )
@@ -465,6 +493,7 @@ private fun WindowsApp(
     ownerWindow: AwtWindow? = null,
     qa: WindowsQaSession? = null,
     launchedFromAutostart: Boolean = false,
+    controllerOverride: WindowsRuntimeController? = null,
     trayActions: Channel<String>? = null,
     onTrayStateChanged: (
         connected: Boolean,
@@ -472,23 +501,27 @@ private fun WindowsApp(
         activeRouteTag: String,
         routes: List<WindowsProfileRoute>,
         enableRuBypass: Boolean,
-    ) -> Unit = { _, _, _, _, _ -> },
+        serviceRunning: Boolean,
+    ) -> Unit = { _, _, _, _, _, _ -> },
 ) {
     val compositionStart = if (qa?.profiling?.value == true) System.nanoTime() else 0L
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current.density
     val clipboardManager = LocalClipboardManager.current
     val routingSearchFocusRequester = remember { FocusRequester() }
-    val controller by remember(qa) {
+    val controller by remember(qa, controllerOverride) {
         lazy {
             check(qa == null || qa.realAccess) { "Runtime unavailable in UI QA mode" }
             if (qa?.realAccess == true) windowsAccessAcceptanceController(qa.sessionDirectory.resolve("access-data").toFile())
-            else WindowsRuntimeController()
+            else controllerOverride ?: WindowsRuntimeController()
         }
     }
     val recoveryDeliveryReady = remember(qa) { CompletableDeferred<WindowsRecoveryDelivery?>() }
     var qaRevision by remember { mutableStateOf(1L) }
     val runtimeCommandGeneration = remember { WindowsRuntimeCommandGeneration() }
+    val trayActionBuffer = remember { PendingTrayActionBuffer() }
+    val sessionAutoProbeGate = remember { SessionAutoProbeGate() }
+    var serviceHealthy by remember { mutableStateOf(false) }
     var connectionStatus by remember { mutableStateOf(ConnectionStatus.Disconnected) }
     var activeRoute by remember { mutableStateOf(WindowsAppConfig().activeRoute) }
     var resolvedActiveRoute by remember { mutableStateOf("auto") }
@@ -673,7 +706,15 @@ private fun WindowsApp(
         physicalBindInterface = cfg.physicalBindInterface.orEmpty()
     }
 
-    LaunchedEffect(connectionStatus, activeRoute, resolvedActiveRoute, availableRoutes, enableRuBypass) {
+    LaunchedEffect(
+        connectionStatus,
+        activeRoute,
+        resolvedActiveRoute,
+        availableRoutes,
+        enableRuBypass,
+        serviceHealthy,
+        runtimeMode,
+    ) {
         val label = if (activeRoute == "auto" && resolvedActiveRoute.isNotBlank() && resolvedActiveRoute != "auto") {
             "AUTO → ${activeRouteLabel(resolvedActiveRoute)}"
         } else {
@@ -685,6 +726,7 @@ private fun WindowsApp(
             activeRoute,
             availableRoutes,
             enableRuBypass,
+            serviceHealthy || (connectionStatus == ConnectionStatus.Connected && runtimeMode == "tun"),
         )
     }
 
@@ -853,10 +895,6 @@ private fun WindowsApp(
             return@LaunchedEffect
         }
         var snapshotLoaded = false
-        var snapshotSessionReady = false
-        var snapshotSignedIn = false
-        var snapshotProfileSource = "legacy"
-        var snapshotBootstrapExpiresAt = 0L
         var autoCheckUpdates = false
         runWindowsUiAction(
             setBusy = { busy = it },
@@ -875,52 +913,85 @@ private fun WindowsApp(
             appRoutingState = snapshot.appRouting
             recoveryPreferenceLoaded = true
             autoCheckUpdates = snapshot.config.autoCheckUpdates
-            snapshotSessionReady = snapshot.session.ready
-            snapshotSignedIn = snapshot.session.signedIn
-            snapshotProfileSource = snapshot.config.profileSource
-            snapshotBootstrapExpiresAt = snapshot.config.bootstrapExpiresAtEpochMillis
+            val snapshotSessionReady = snapshot.session.ready
+            val snapshotSignedIn = snapshot.session.signedIn
+            val snapshotProfileSource = snapshot.config.profileSource
+            val snapshotBootstrapExpiresAt = snapshot.config.bootstrapExpiresAtEpochMillis
             snapshotLoaded = true
-            if (qa == null && runtimeMode == "tun") {
-                lastMessage = "Проверка службы GATES…"
-                val prepared = withContext(Dispatchers.IO) { controller.run("prepare-runtime") }
-                lastMessage = if (prepared.exitCode == 0) "" else windowsUiResultMessage("prepare-runtime", prepared)
-            }
-        }
-        if (!snapshotLoaded) return@LaunchedEffect
-        if (qa?.realAccess == true) return@LaunchedEffect
+            if (qa?.realAccess == true) return@runWindowsUiAction
 
-        val startupGeneration = runtimeCommandGeneration.capture()
-        var liveConnected = false
-        runCatching {
-            val live = withContext(Dispatchers.IO) { controller.queryLiveRuntimeStatus() }
-            if (runtimeCommandGeneration.isUnchanged(startupGeneration)) {
-                protectionState = live.protectionState
-                resolvedActiveRoute = live.resolvedRoute
-                tunnelStartedAtMillis = live.startedAtEpochMillis
-                liveConnected = live.connected
-                if (live.connected) {
-                    connectionStatus = ConnectionStatus.Connected
-                    val roomNetResult = withContext(Dispatchers.IO) { controller.run("roomnet-info") }
-                    if (runtimeCommandGeneration.isUnchanged(startupGeneration)) {
-                        roomNetMessage = roomNetUiMessage(roomNetResult)
+            val startupGeneration = runtimeCommandGeneration.capture()
+            var liveConnected = false
+            runCatching {
+                val live = withContext(Dispatchers.IO) { controller.queryLiveRuntimeStatus() }
+                if (runtimeCommandGeneration.isUnchanged(startupGeneration)) {
+                    serviceHealthy = live.serviceHealthy
+                    protectionState = live.protectionState
+                    resolvedActiveRoute = live.resolvedRoute
+                    tunnelStartedAtMillis = live.startedAtEpochMillis
+                    liveConnected = live.connected
+                    if (live.connected) {
+                        connectionStatus = ConnectionStatus.Connected
+                        val roomNetResult = withContext(Dispatchers.IO) { controller.run("roomnet-info") }
+                        if (runtimeCommandGeneration.isUnchanged(startupGeneration)) {
+                            roomNetMessage = roomNetUiMessage(roomNetResult)
+                        }
                     }
                 }
             }
-        }
 
-        val expiredAnonBootstrap = snapshotProfileSource == "bootstrap" &&
-            !snapshotSignedIn &&
-            snapshotBootstrapExpiresAt in 1..System.currentTimeMillis()
-        if (
-            launchedFromAutostart &&
-            snapshotSessionReady &&
-            !liveConnected &&
-            !expiredAnonBootstrap &&
-            runtimeCommandGeneration.isUnchanged(startupGeneration)
-        ) {
-            runWindowsUiAction(
-                setBusy = { busy = it },
-                onFailure = { lastMessage = it },
+            var prepareFailedNonRetryable = false
+            if (
+                qa == null &&
+                runtimeMode == "tun" &&
+                !shouldSkipAutostartPrepareRuntime(
+                    launchedFromAutostart = launchedFromAutostart,
+                    runtimeMode = runtimeMode,
+                    serviceHealthy = serviceHealthy,
+                )
+            ) {
+                lastMessage = "Проверка службы GATES…"
+                val prepared = withContext(Dispatchers.IO) { controller.run("prepare-runtime") }
+                if (prepared.exitCode == 0) {
+                    serviceHealthy = true
+                    lastMessage = ""
+                    lastMessageIsError = false
+                    if (!liveConnected && runtimeCommandGeneration.isUnchanged(startupGeneration)) {
+                        runCatching {
+                            val liveAfterPrepare = withContext(Dispatchers.IO) { controller.queryLiveRuntimeStatus() }
+                            if (runtimeCommandGeneration.isUnchanged(startupGeneration)) {
+                                serviceHealthy = liveAfterPrepare.serviceHealthy
+                                protectionState = liveAfterPrepare.protectionState
+                                resolvedActiveRoute = liveAfterPrepare.resolvedRoute
+                                tunnelStartedAtMillis = liveAfterPrepare.startedAtEpochMillis
+                                liveConnected = liveAfterPrepare.connected
+                                if (liveAfterPrepare.connected) {
+                                    connectionStatus = ConnectionStatus.Connected
+                                    val roomNetResult = withContext(Dispatchers.IO) { controller.run("roomnet-info") }
+                                    if (runtimeCommandGeneration.isUnchanged(startupGeneration)) {
+                                        roomNetMessage = roomNetUiMessage(roomNetResult)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    prepareFailedNonRetryable = isNonRetryableAutostartConnectFailure(prepared)
+                    lastMessage = windowsUiResultMessage("prepare-runtime", prepared)
+                    lastMessageIsError = true
+                }
+            }
+
+            val expiredAnonBootstrap = snapshotProfileSource == "bootstrap" &&
+                !snapshotSignedIn &&
+                snapshotBootstrapExpiresAt in 1..System.currentTimeMillis()
+            if (
+                launchedFromAutostart &&
+                snapshotSessionReady &&
+                !liveConnected &&
+                !expiredAnonBootstrap &&
+                !prepareFailedNonRetryable &&
+                runtimeCommandGeneration.isUnchanged(startupGeneration)
             ) {
                 var connectResult = RuntimeCommandResult(1, "")
                 val maxAttempts = 3
@@ -929,13 +1000,7 @@ private fun WindowsApp(
                     connectionStatus = ConnectionStatus.Connecting
                     connectResult = withContext(Dispatchers.IO) { controller.run("connect") }
                     if (connectResult.exitCode == 0) break
-                    val failureCode = windowsUiFailureCode("connect", connectResult)
-                    val nonRetryable = failureCode in setOf(
-                        "GATES_UAC_CANCELLED",
-                        "GATES_INSTALL_LOCATION",
-                        "GATES_ROUTE_UNAVAILABLE",
-                    )
-                    if (nonRetryable || attempt == maxAttempts) break
+                    if (isNonRetryableAutostartConnectFailure(connectResult) || attempt == maxAttempts) break
                     delay(3_000)
                 }
                 if (runtimeCommandGeneration.isUnchanged(startupGeneration)) {
@@ -962,6 +1027,7 @@ private fun WindowsApp(
                             runCatching { controller.queryLiveRuntimeStatus() }.getOrNull()
                         }
                         if (liveAfterConnect != null) {
+                            serviceHealthy = liveAfterConnect.serviceHealthy
                             protectionState = liveAfterConnect.protectionState
                             resolvedActiveRoute = liveAfterConnect.resolvedRoute
                             if (liveAfterConnect.startedAtEpochMillis != null) {
@@ -969,12 +1035,16 @@ private fun WindowsApp(
                             }
                         }
                         lastMessage = ""
+                        lastMessageIsError = false
                     } else {
                         lastMessage = windowsUiResultMessage("connect", connectResult)
+                        lastMessageIsError = true
                     }
                 }
             }
         }
+        if (!snapshotLoaded) return@LaunchedEffect
+        if (qa?.realAccess == true) return@LaunchedEffect
 
         if (autoCheckUpdates) {
             runCatching {
@@ -996,6 +1066,7 @@ private fun WindowsApp(
             val generationBeforePoll = runtimeCommandGeneration.capture()
             val live = withContext(Dispatchers.IO) { runCatching { controller.queryLiveRuntimeStatus() }.getOrNull() }
             if (live != null && runtimeCommandGeneration.isUnchanged(generationBeforePoll) && !busy) {
+                serviceHealthy = live.serviceHealthy
                 protectionState = live.protectionState
                 resolvedActiveRoute = live.resolvedRoute
                 tunnelStartedAtMillis = live.startedAtEpochMillis
@@ -1030,18 +1101,28 @@ private fun WindowsApp(
         }
     }
 
-    LaunchedEffect(qa, connectionStatus, activeRoute) {
+    LaunchedEffect(qa, connectionStatus, activeRoute, tunnelStartedAtMillis) {
         if (qa != null) return@LaunchedEffect
         if (connectionStatus != ConnectionStatus.Connected) {
             latestLatencyMs = null
+            sessionAutoProbeGate.reset()
             return@LaunchedEffect
         }
-        delay(600)
-        if (connectionStatus != ConnectionStatus.Connected || busy || latestLatencyMs != null) return@LaunchedEffect
-        val probe = withContext(Dispatchers.IO) { runCatching { controller.run("test") }.getOrNull() }
-        val measured = probe?.output?.let(::parseBestLatencyMsFromTestOutput)
-        if (measured != null && connectionStatus == ConnectionStatus.Connected) {
-            latestLatencyMs = measured
+        delay(800)
+        if (connectionStatus != ConnectionStatus.Connected || busy || connectionTestRunning || latestLatencyMs != null) {
+            return@LaunchedEffect
+        }
+        val sessionKey = "${tunnelStartedAtMillis ?: 0L}:$activeRoute"
+        if (!sessionAutoProbeGate.tryAcquire(sessionKey)) return@LaunchedEffect
+        connectionTestRunning = true
+        try {
+            val probe = withContext(Dispatchers.IO) { runCatching { controller.run("test") }.getOrNull() }
+            val measured = probe?.output?.let(::parseBestLatencyMsFromTestOutput)
+            if (measured != null && connectionStatus == ConnectionStatus.Connected) {
+                latestLatencyMs = measured
+            }
+        } finally {
+            connectionTestRunning = false
         }
     }
 
@@ -1180,6 +1261,7 @@ private fun WindowsApp(
                 }
                 val live = withContext(Dispatchers.IO) { runCatching { controller.queryLiveRuntimeStatus() }.getOrNull() }
                 if (live != null) {
+                    serviceHealthy = live.serviceHealthy
                     protectionState = live.protectionState
                     resolvedActiveRoute = live.resolvedRoute
                     tunnelStartedAtMillis = windowsUiResolvedStartedAtMillis(
@@ -1191,7 +1273,7 @@ private fun WindowsApp(
                 }
                 if (command == "check-update" && result.exitCode == 0) {
                     updateAvailable = result.output.contains("Update available: true")
-                } else if (command == "update" && result.exitCode == 0) {
+                } else if (command == "update" && result.exitCode == 0 && GATES_UPDATE_PAGE_OPENED !in result.output) {
                     updateAvailable = false
                 }
                 if (result.accessFailure != null) {
@@ -1208,28 +1290,48 @@ private fun WindowsApp(
         }
     }
 
+    fun dispatchTrayAction(action: String) {
+        if (qa != null) return
+        when {
+            action == "toggle" -> {
+                if (windowsPrimaryActionIsStop(connectionStatus == ConnectionStatus.Connected, killSwitchEnabled, protectionState)) {
+                    launchRuntime("Отключение", "stop", nextStatus = ConnectionStatus.Disconnected)
+                } else {
+                    launchRuntime("Подключение", "connect", nextStatus = ConnectionStatus.Connected)
+                }
+            }
+            action == "test" -> launchRuntime("Проверка", "test")
+            action == "toggle-ru-bypass" -> {
+                launchRuntime("RU-автообход", "set-ru-bypass", argument = (!enableRuBypass).toString())
+            }
+            action.startsWith("select-route:") -> {
+                val tag = action.removePrefix("select-route:")
+                if (tag.isNotBlank()) launchRuntime("Маршрут $tag", "set-route", route = tag)
+            }
+        }
+    }
+
     LaunchedEffect(trayActions) {
         val actions = trayActions ?: return@LaunchedEffect
         for (action in actions) {
-            if (qa != null || busy) continue
-            when {
-                action == "toggle" -> {
-                    if (windowsPrimaryActionIsStop(connectionStatus == ConnectionStatus.Connected, killSwitchEnabled, protectionState)) {
-                        launchRuntime("Отключение", "stop", nextStatus = ConnectionStatus.Disconnected)
-                    } else {
-                        launchRuntime("Подключение", "connect", nextStatus = ConnectionStatus.Connected)
-                    }
-                }
-                action == "test" -> launchRuntime("Проверка", "test")
-                action == "toggle-ru-bypass" -> {
-                    launchRuntime("RU-автообход", "set-ru-bypass", argument = (!enableRuBypass).toString())
-                }
-                action.startsWith("select-route:") -> {
-                    val tag = action.removePrefix("select-route:")
-                    if (tag.isNotBlank()) launchRuntime("Маршрут $tag", "set-route", route = tag)
-                }
+            if (qa != null) continue
+            val dispatched = trayActionBuffer.offerOrDispatch(
+                action = action,
+                busy = busy,
+                dispatch = ::dispatchTrayAction,
+            )
+            if (dispatched) {
+                yield()
             }
         }
+    }
+
+    LaunchedEffect(busy, qa) {
+        if (qa != null || busy) return@LaunchedEffect
+        trayActionBuffer.drainIfIdle(
+            busy = false,
+            dispatch = ::dispatchTrayAction,
+        )
     }
 
     fun launchAppRouting(label: String, command: String, argument: String = "") {
@@ -2017,6 +2119,7 @@ private fun WindowsApp(
                                     accessPending = false
                                     routeStack = routeStack.push(WindowsRoute.Access)
                                 },
+                                onOpenUpdates = { navigateToRoute(WindowsRoute.Settings) },
                             )
                         }
 
@@ -2904,3 +3007,92 @@ private fun routeProtocol(route: String): VpnProtocol =
 
 private fun routeProtocolLabel(route: String): String =
     windowsRouteProtocolLabel(route)
+
+internal class PendingTrayActionBuffer {
+    private var pending: String? = null
+
+    fun offerOrDispatch(action: String, busy: Boolean, dispatch: (String) -> Unit): Boolean {
+        val normalized = action.trim()
+        if (normalized.isBlank()) return false
+        if (busy) {
+            pending = normalized
+            return false
+        }
+        pending = null
+        dispatch(normalized)
+        return true
+    }
+
+    fun drainIfIdle(busy: Boolean, dispatch: (String) -> Unit): Boolean {
+        if (busy) return false
+        val next = pending ?: return false
+        pending = null
+        dispatch(next)
+        return true
+    }
+
+    fun peek(): String? = pending
+
+    fun clear() {
+        pending = null
+    }
+}
+
+internal class SessionAutoProbeGate(
+    private val minIntervalMillis: Long = 30_000L,
+    private val nowMillis: () -> Long = System::currentTimeMillis,
+) {
+    private var lastProbedSessionKey: String? = null
+    private var lastProbeAtMillis: Long = 0L
+
+    fun tryAcquire(sessionKey: String): Boolean {
+        if (sessionKey.isBlank()) return false
+        if (lastProbedSessionKey == sessionKey) return false
+        val now = nowMillis()
+        if (lastProbeAtMillis > 0L && now - lastProbeAtMillis < minIntervalMillis) return false
+        lastProbedSessionKey = sessionKey
+        lastProbeAtMillis = now
+        return true
+    }
+
+    fun reset() {
+        lastProbedSessionKey = null
+    }
+}
+
+internal fun shouldSkipAutostartPrepareRuntime(
+    launchedFromAutostart: Boolean,
+    runtimeMode: String,
+    serviceHealthy: Boolean,
+): Boolean = launchedFromAutostart && runtimeMode == "tun" && serviceHealthy
+
+internal fun isNonRetryableAutostartConnectFailure(result: RuntimeCommandResult): Boolean {
+    if (result.exitCode == 0) return true
+    val failureCode = windowsUiFailureCode("connect", result)
+    val setupStage = windowsRuntimeSetupStage(result)
+    return failureCode in setOf(
+        "GATES_UAC_CANCELLED",
+        "GATES_INSTALL_LOCATION",
+        "GATES_ROUTE_UNAVAILABLE",
+        "GATES_SERVICE_SETUP",
+    ) || setupStage == "elevated_timeout" || setupStage == "uac_approval"
+}
+
+internal fun runBoundedAppExitCleanup(
+    timeoutMillis: Long = 5_000L,
+    cleanup: () -> Unit,
+    onComplete: () -> Unit,
+) {
+    val safeTimeoutMs = timeoutMillis.coerceAtLeast(100L)
+    val cleanupThread = Thread({ runCatching(cleanup) }, "gates-exit-cleanup").apply {
+        isDaemon = true
+        start()
+    }
+    Thread({
+        runCatching { cleanupThread.join(safeTimeoutMs) }
+        onComplete()
+    }, "gates-exit-waiter").apply {
+        isDaemon = true
+        start()
+    }
+}

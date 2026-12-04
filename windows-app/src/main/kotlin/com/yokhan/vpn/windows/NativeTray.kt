@@ -48,7 +48,18 @@ internal data class NativeTrayStateSnapshot(
     val activeRouteTag: String = "auto",
     val routes: List<WindowsProfileRoute> = emptyList(),
     val enableRuBypass: Boolean = true,
+    val windowVisible: Boolean = true,
+    val serviceRunning: Boolean = false,
 )
+
+internal fun nativeTrayWindowVisibilityLabel(
+    windowVisible: Boolean,
+    serviceRunning: Boolean,
+): String = when {
+    !windowVisible -> "Открыть окно GATES"
+    serviceRunning -> "Свернуть в трей (служба работает)"
+    else -> "Свернуть в трей"
+}
 
 class NativeTray internal constructor(
     private val onOpen: () -> Unit,
@@ -86,6 +97,7 @@ class NativeTray internal constructor(
     @Volatile
     private var trayIcon: TrayIcon? = null
     private var statusItem: MenuItem? = null
+    private var windowVisibilityItem: MenuItem? = null
     private var toggleItem: MenuItem? = null
     private var routeMenu: Menu? = null
     private var ruBypassItem: MenuItem? = null
@@ -146,8 +158,12 @@ class NativeTray internal constructor(
 
         val menu = PopupMenu()
         val status = MenuItem("GATES · проверка…").apply { isEnabled = false }
-        val open = MenuItem("Открыть GATES").apply {
-            addActionListener { onOpen() }
+        val windowVisibility = MenuItem(
+            nativeTrayWindowVisibilityLabel(latestState.windowVisible, latestState.serviceRunning),
+        ).apply {
+            addActionListener {
+                if (latestState.windowVisible) onHideToTray() else onOpen()
+            }
         }
         val toggle = MenuItem("Подключить туннель").apply {
             addActionListener { onToggleConnection() }
@@ -159,20 +175,16 @@ class NativeTray internal constructor(
         val test = MenuItem("Проверить соединение").apply {
             addActionListener { onTestConnection() }
         }
-        val hide = MenuItem("Свернуть в трей (служба работает)").apply {
-            addActionListener { onHideToTray() }
-        }
         val quit = MenuItem("Выйти из интерфейса GATES").apply {
             addActionListener { onQuit() }
         }
         menu.add(status)
         menu.addSeparator()
-        menu.add(open)
+        menu.add(windowVisibility)
         menu.add(toggle)
         menu.add(routesSubmenu)
         menu.add(ruItem)
         menu.add(test)
-        menu.add(hide)
         menu.addSeparator()
         menu.add(quit)
 
@@ -189,6 +201,7 @@ class NativeTray internal constructor(
             return
         }
         statusItem = status
+        windowVisibilityItem = windowVisibility
         toggleItem = toggle
         routeMenu = routesSubmenu
         ruBypassItem = ruItem
@@ -207,12 +220,27 @@ class NativeTray internal constructor(
         )
     }
 
+    internal fun updateWindowVisibility(windowVisible: Boolean) {
+        val current = latestState
+        if (current.windowVisible == windowVisible) return
+        val snapshot = current.copy(windowVisible = windowVisible)
+        latestState = snapshot
+        runOnUiThread {
+            if (trayIcon == null && !disposed.get()) {
+                ensureInstalledOnUiThread()
+            }
+            applyStateOnUiThread(snapshot)
+        }
+    }
+
     internal fun updateState(
         connected: Boolean,
         activeRouteLabel: String,
         activeRouteTag: String,
         routes: List<WindowsProfileRoute>,
         enableRuBypass: Boolean,
+        windowVisible: Boolean = latestState.windowVisible,
+        serviceRunning: Boolean = latestState.serviceRunning,
     ) {
         val snapshot = NativeTrayStateSnapshot(
             connected = connected,
@@ -220,6 +248,8 @@ class NativeTray internal constructor(
             activeRouteTag = activeRouteTag,
             routes = routes,
             enableRuBypass = enableRuBypass,
+            windowVisible = windowVisible,
+            serviceRunning = serviceRunning,
         )
         latestState = snapshot
         runOnUiThread {
@@ -233,6 +263,10 @@ class NativeTray internal constructor(
     private fun applyStateOnUiThread(snapshot: NativeTrayStateSnapshot) {
         val stateText = if (snapshot.connected) "Подключено (${snapshot.activeRouteLabel})" else "Отключено"
         statusItem?.label = "GATES · $stateText"
+        windowVisibilityItem?.label = nativeTrayWindowVisibilityLabel(
+            windowVisible = snapshot.windowVisible,
+            serviceRunning = snapshot.serviceRunning,
+        )
         toggleItem?.label = if (snapshot.connected) "Отключить туннель" else "Подключить туннель"
         ruBypassItem?.label = "Умный автообход РФ: ${if (snapshot.enableRuBypass) "ВКЛ" else "ВЫКЛ"}"
         trayIcon?.toolTip = "GATES — $stateText"
@@ -281,6 +315,7 @@ class NativeTray internal constructor(
     private fun clearMenuRefs() {
         trayIcon = null
         statusItem = null
+        windowVisibilityItem = null
         toggleItem = null
         routeMenu = null
         ruBypassItem = null

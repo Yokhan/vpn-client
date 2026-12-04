@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 data class TunnelDiagnosticSnapshot(
     val sessionId: String,
@@ -16,10 +17,7 @@ interface TunnelChild {
     fun isAlive(): Boolean
     fun requestStop()
     fun awaitStopped(timeoutMillis: Long): Boolean
-    fun stopPreservingSidecar(timeoutMillis: Long): Boolean {
-        requestStop()
-        return awaitStopped(timeoutMillis)
-    }
+    fun stopPreservingSidecar(timeoutMillis: Long): Boolean = awaitStopped(timeoutMillis)
 }
 
 fun interface TunnelLauncher {
@@ -89,10 +87,19 @@ class SerializedTunnelSupervisor(
         data object Clear : PersistenceRepair
     }
 
+    private data class PublishedState(
+        val ownedChild: TunnelChild? = null,
+        val ownedChildConfig: ValidatedSingBoxConfig? = null,
+        val activeConfig: ValidatedSingBoxConfig? = null,
+        val diagnosticSessionId: String? = null,
+        val diagnosticConfig: ValidatedSingBoxConfig? = null,
+    )
+
     private var nowMillis: () -> Long = System::currentTimeMillis
     private var nowNanos: () -> Long = System::nanoTime
     private var sleepMillis: (Long) -> Unit = Thread::sleep
     private val lock = Any()
+    private val publishedState = AtomicReference(PublishedState())
     private var ownedChild: TunnelChild? = null
     private var ownedChildConfig: ValidatedSingBoxConfig? = null
     private var activeConfig: ValidatedSingBoxConfig? = null
@@ -106,6 +113,9 @@ class SerializedTunnelSupervisor(
     private var protectionStopPending = false
     private var protectionFailurePending = false
     private var standingProtection: SelectedAppProtection? = null
+    @Volatile
+    internal var lastProtectionRestoreError: String? = null
+        private set
 
     internal constructor(
         launcher: TunnelLauncher,
@@ -119,82 +129,87 @@ class SerializedTunnelSupervisor(
     }
 
     fun start(config: ValidatedSingBoxConfig): TunnelStartResult = synchronized(lock) {
-        if (shuttingDown) throw IOException("Tunnel service is shutting down")
         try {
-            launcher.preflight(config)
-        } catch (_: Exception) {
-            throw IOException("Tunnel configuration was rejected")
-        }
+            if (shuttingDown) throw IOException("Tunnel service is shutting down")
+            try {
+                launcher.preflight(config)
+            } catch (_: Exception) {
+                throw IOException("Tunnel configuration was rejected")
+            }
 
-        val previousConfig = activeConfig
-        if (protectionStopPending || protectionFailurePending) {
-            throw IOException("Selected-app protection must be explicitly stopped before another start")
-        }
-        if ((previousConfig?.protection != null || ownedChildConfig?.protection != null) && config.protection == null) {
-            throw IOException("Selected-app protection must be explicitly stopped before unguarded start")
-        }
-        if (standingProtection != null && config.protection == null) {
-            throw IOException("Standing selected-app protection is armed; guarded start required")
-        }
-        val child = liveOwnedChild()
-        if (child != null && ownedChildConfig == config) {
-            if (previousConfig == config) {
+            val previousConfig = activeConfig
+            if (protectionStopPending || protectionFailurePending) {
+                throw IOException("Selected-app protection must be explicitly stopped before another start")
+            }
+            if ((previousConfig?.protection != null || ownedChildConfig?.protection != null) && config.protection == null) {
+                throw IOException("Selected-app protection must be explicitly stopped before unguarded start")
+            }
+            if (standingProtection != null && config.protection == null) {
+                throw IOException("Standing selected-app protection is armed; guarded start required")
+            }
+            val child = liveOwnedChild()
+            if (child != null && ownedChildConfig == config) {
+                verifyOrRepairAlreadyRunningProtection(config, child)
+                if (previousConfig == config) {
+                    resetRestartBackoff()
+                    return@synchronized TunnelStartResult.AlreadyRunning
+                }
+                persistCandidate(config, previousConfig)
+                activeConfig = config
                 resetRestartBackoff()
                 return@synchronized TunnelStartResult.AlreadyRunning
             }
-            persistCandidate(config, previousConfig)
-            activeConfig = config
-            resetRestartBackoff()
-            return@synchronized TunnelStartResult.AlreadyRunning
-        }
 
-        if (child != null && (ownedChildConfig?.protection != null || config.protection != null)) {
-            try {
-                launcher.blockProtection()
+            if (child != null && (ownedChildConfig?.protection != null || config.protection != null)) {
+                try {
+                    launcher.blockProtection()
+                } catch (_: Exception) {
+                    throw IOException("Selected-app protection could not be blocked before replacement")
+                }
+            }
+
+            if (child == null) {
+                armProtection(config)
+                persistCandidate(config, previousConfig)
+                if (previousConfig != null && previousConfig != config) {
+                    return@synchronized launchReplacement(config, previousConfig)
+                }
+                activeConfig = config
+                return@synchronized launchAcceptedConfig(config, TunnelStartResult.Started)
+            }
+
+            persistCandidate(config, previousConfig)
+            val preserveSidecar = config.sidecar != null && ownedChildConfig?.sidecar == config.sidecar
+            val stopped = try {
+                child.requestStop()
+                if (preserveSidecar) {
+                    child.stopPreservingSidecar(RESTART_STOP_TIMEOUT_MILLIS)
+                } else {
+                    child.awaitStopped(RESTART_STOP_TIMEOUT_MILLIS)
+                }
             } catch (_: Exception) {
-                throw IOException("Selected-app protection could not be blocked before replacement")
+                false
             }
-        }
-
-        if (child == null) {
-            armProtection(config)
-            persistCandidate(config, previousConfig)
-            if (previousConfig != null && previousConfig != config) {
-                return@synchronized launchReplacement(config, previousConfig)
+            if (!stopped) {
+                val persistenceRestored = restorePersistence(previousConfig)
+                if (persistenceRestored) throw IOException("Existing tunnel could not be stopped")
+                throw IOException("Existing tunnel could not be stopped; prior desired state restoration is pending")
             }
-            activeConfig = config
-            return@synchronized launchAcceptedConfig(config, TunnelStartResult.Started)
-        }
+            ownedChild = null
+            ownedChildConfig = null
+            publishStateLocked()
 
-        persistCandidate(config, previousConfig)
-        val preserveSidecar = config.sidecar != null && ownedChildConfig?.sidecar == config.sidecar
-        val stopped = try {
-            if (preserveSidecar) {
-                child.requestStop()
-                child.stopPreservingSidecar(RESTART_STOP_TIMEOUT_MILLIS)
-            } else {
-                child.requestStop()
-                child.awaitStopped(RESTART_STOP_TIMEOUT_MILLIS)
+            try {
+                launcher.armProtection(config)
+            } catch (_: Exception) {
+                if (previousConfig != null) rollbackReplacement(previousConfig)
+                throw IOException("Selected-app protection could not be armed")
             }
-        } catch (_: Exception) {
-            false
-        }
-        if (!stopped) {
-            val persistenceRestored = restorePersistence(previousConfig)
-            if (persistenceRestored) throw IOException("Existing tunnel could not be stopped")
-            throw IOException("Existing tunnel could not be stopped; prior desired state restoration is pending")
-        }
-        ownedChild = null
-        ownedChildConfig = null
 
-        try {
-            launcher.armProtection(config)
-        } catch (_: Exception) {
-            if (previousConfig != null) rollbackReplacement(previousConfig)
-            throw IOException("Selected-app protection could not be armed")
+            return@synchronized launchReplacement(config, previousConfig)
+        } finally {
+            publishStateLocked()
         }
-
-        return@synchronized launchReplacement(config, previousConfig)
     }
 
     private fun launchReplacement(
@@ -233,72 +248,81 @@ class SerializedTunnelSupervisor(
     }
 
     fun stop(): TunnelStopResult = synchronized(lock) {
-        diagnosticSessionId = null
-        val protectedStop = activeConfig?.protection != null || ownedChildConfig?.protection != null || protectionStopPending ||
-            launcher.protectionStatus() != ProtectionStatus.DISABLED
-        if (protectedStop) {
-            runCatching(launcher::blockProtection).getOrElse { throw IOException("Selected-app protection could not be blocked") }
-            activeConfig = null
-            pendingPersistenceRepair = null
-            protectionStopPending = true
+        try {
+            diagnosticSessionId = null
+            diagnosticConfig = null
+            val protectedStop = activeConfig?.protection != null || ownedChildConfig?.protection != null || protectionStopPending ||
+                launcher.protectionStatus() != ProtectionStatus.DISABLED
+            if (protectedStop) {
+                runCatching(launcher::blockProtection).getOrElse { throw IOException("Selected-app protection could not be blocked") }
+                activeConfig = null
+                pendingPersistenceRepair = null
+                protectionStopPending = true
+                try {
+                    launcher.clearPersistedConfig()
+                } catch (_: Exception) {
+                    throw IOException("Selected-app protection remains blocked because desired state could not be cleared")
+                }
+                val result = stopOwnedChild()
+                if (result == TunnelStopResult.StopRequested) {
+                    throw IOException("Selected-app protection remains blocked because the tunnel did not stop")
+                }
+                val standing = standingProtection
+                if (standing != null) {
+                    try {
+                        launcher.armProtection(ValidatedSingBoxConfig("{}", standing))
+                        protectionStopPending = false
+                        protectionFailurePending = false
+                    } catch (_: Exception) {
+                        protectionStopPending = true
+                        throw IOException("Selected-app protection remains blocked because standing protection could not be re-armed")
+                    }
+                } else {
+                    try {
+                        launcher.releaseProtection()
+                        protectionStopPending = false
+                        protectionFailurePending = false
+                    } catch (_: Exception) {
+                        protectionStopPending = true
+                        throw IOException("Selected-app protection remains blocked because stop cleanup failed")
+                    }
+                }
+                resetRestartBackoff()
+                return@synchronized result
+            }
             try {
                 launcher.clearPersistedConfig()
             } catch (_: Exception) {
-                throw IOException("Selected-app protection remains blocked because desired state could not be cleared")
+                activeConfig = null
+                pendingPersistenceRepair = PersistenceRepair.Clear
+                scheduleNextRestart()
+                stopOwnedChild()
+                throw IOException("Tunnel desired state could not be cleared; retry is scheduled")
             }
-            val result = stopOwnedChild()
-            if (result == TunnelStopResult.StopRequested) {
-                throw IOException("Selected-app protection remains blocked because the tunnel did not stop")
-            }
-            val standing = standingProtection
-            if (standing != null) {
-                try {
-                    launcher.armProtection(ValidatedSingBoxConfig("{}", standing))
-                    protectionStopPending = false
-                    protectionFailurePending = false
-                } catch (_: Exception) {
-                    protectionStopPending = true
-                    throw IOException("Selected-app protection remains blocked because standing protection could not be re-armed")
-                }
-            } else {
-                try {
-                    launcher.releaseProtection()
-                    protectionStopPending = false
-                    protectionFailurePending = false
-                } catch (_: Exception) {
-                    protectionStopPending = true
-                    throw IOException("Selected-app protection remains blocked because stop cleanup failed")
-                }
-            }
-            resetRestartBackoff()
-            return@synchronized result
-        }
-        try {
-            launcher.clearPersistedConfig()
-        } catch (_: Exception) {
             activeConfig = null
-            pendingPersistenceRepair = PersistenceRepair.Clear
-            scheduleNextRestart()
+            pendingPersistenceRepair = null
+            resetRestartBackoff()
             stopOwnedChild()
-            throw IOException("Tunnel desired state could not be cleared; retry is scheduled")
+        } finally {
+            publishStateLocked()
         }
-        activeConfig = null
-        pendingPersistenceRepair = null
-        resetRestartBackoff()
-        stopOwnedChild()
     }
 
     fun shutdown(): TunnelStopResult = synchronized(lock) {
-        shuttingDown = true
-        if (activeConfig?.protection != null || ownedChildConfig?.protection != null ||
-            protectionStopPending || protectionFailurePending) {
-            runCatching(launcher::blockProtection)
-            runCatching(launcher::closeProtectionPermitsOnly)
+        try {
+            shuttingDown = true
+            if (activeConfig?.protection != null || ownedChildConfig?.protection != null ||
+                protectionStopPending || protectionFailurePending) {
+                runCatching(launcher::blockProtection)
+                runCatching(launcher::closeProtectionPermitsOnly)
+            }
+            stopOwnedChild()
+        } finally {
+            publishStateLocked()
         }
-        stopOwnedChild()
     }
 
-    fun protectionStatus(): ProtectionStatus = synchronized(lock) { launcher.protectionStatus() }
+    fun protectionStatus(): ProtectionStatus = launcher.protectionStatus()
 
     fun armStandingProtection(protection: SelectedAppProtection) = synchronized(lock) {
         if (shuttingDown) throw IOException("Tunnel service is shutting down")
@@ -348,89 +372,114 @@ class SerializedTunnelSupervisor(
         standingProtection = null
     }
 
-    fun coreExecutablePath(): String? = synchronized(lock) { launcher.coreExecutablePath() }
+    fun coreExecutablePath(): String? = launcher.coreExecutablePath()
 
-    fun reservedProtectionPaths(): Set<String>? = synchronized(lock) { launcher.reservedProtectionPaths() }
+    fun reservedProtectionPaths(): Set<String>? = launcher.reservedProtectionPaths()
 
     fun restorePersisted(): Boolean = synchronized(lock) {
-        if (shuttingDown) return@synchronized false
-        if (activeConfig != null || liveOwnedChild() != null) return@synchronized false
-        val standing = runCatching { launcher.loadStandingProtection() }.getOrNull()
-        if (standing != null) {
-            standingProtection = standing
-            runCatching { launcher.armProtection(ValidatedSingBoxConfig("{}", standing)) }
-        }
-        val config = launcher.loadPersistedConfig() ?: return@synchronized false
-        if (standing != null && config.protection == null) return@synchronized false
-        activeConfig = config
-        return@synchronized try {
-            launcher.armProtection(config)
-            launcher.preflight(config)
-            ownedChild = launchWithProtection(config)
-            ownedChildConfig = config
-            resetRestartBackoff()
-            true
-        } catch (_: Exception) {
-            discardExitedOwnedChild()
-            scheduleNextRestart()
-            false
+        try {
+            if (shuttingDown) return@synchronized false
+            if (activeConfig != null || liveOwnedChild() != null) return@synchronized false
+            val standing = try {
+                launcher.loadStandingProtection()
+            } catch (failure: Exception) {
+                lastProtectionRestoreError = recordProtectionFailure("restore-load-standing", failure)
+                null
+            }
+            if (standing != null) {
+                standingProtection = standing
+                try {
+                    launcher.armProtection(ValidatedSingBoxConfig("{}", standing))
+                    lastProtectionRestoreError = null
+                } catch (failure: Exception) {
+                    lastProtectionRestoreError = recordProtectionFailure("restore-arm-standing", failure)
+                }
+            }
+            val config = launcher.loadPersistedConfig() ?: return@synchronized false
+            if (standing != null && config.protection == null) return@synchronized false
+            activeConfig = config
+            return@synchronized try {
+                launcher.armProtection(config)
+                launcher.preflight(config)
+                ownedChild = launchWithProtection(config)
+                ownedChildConfig = config
+                resetRestartBackoff()
+                true
+            } catch (failure: Exception) {
+                logProtectionFailure("restore-config", failure)
+                discardExitedOwnedChild()
+                scheduleNextRestart()
+                false
+            }
+        } finally {
+            publishStateLocked()
         }
     }
 
     fun reconcile(): TunnelReconcileResult = synchronized(lock) {
-        if (shuttingDown) return@synchronized TunnelReconcileResult.SHUTTING_DOWN
-        if (protectionFailurePending) {
-            val child = ownedChild
-            if (child != null && runCatching(child::isAlive).getOrDefault(true)) {
-                val stopped = runCatching {
-                    child.requestStop()
-                    child.awaitStopped(RESTART_STOP_TIMEOUT_MILLIS)
-                }.getOrDefault(false)
-                if (!stopped) return@synchronized TunnelReconcileResult.FAILED
-            }
-            ownedChild = null
-            ownedChildConfig = null
-            protectionFailurePending = false
-        }
-        if (pendingPersistenceRepair != null) {
-            if (nowMillis() < nextRestartAtMillis) return@synchronized TunnelReconcileResult.WAITING
-            try {
-                when (val repair = pendingPersistenceRepair) {
-                    is PersistenceRepair.Persist -> launcher.persistConfig(repair.config)
-                    PersistenceRepair.Clear -> launcher.clearPersistedConfig()
-                    null -> Unit
+        try {
+            if (shuttingDown) return@synchronized TunnelReconcileResult.SHUTTING_DOWN
+            if (protectionFailurePending) {
+                val child = ownedChild
+                if (child != null && runCatching(child::isAlive).getOrDefault(true)) {
+                    val stopped = runCatching {
+                        child.requestStop()
+                        child.awaitStopped(RESTART_STOP_TIMEOUT_MILLIS)
+                    }.getOrDefault(false)
+                    if (!stopped) return@synchronized TunnelReconcileResult.FAILED
                 }
-                pendingPersistenceRepair = null
-            } catch (_: Exception) {
+                ownedChild = null
+                ownedChildConfig = null
+                protectionFailurePending = false
+            }
+            if (pendingPersistenceRepair != null) {
+                if (nowMillis() < nextRestartAtMillis) return@synchronized TunnelReconcileResult.WAITING
+                try {
+                    when (val repair = pendingPersistenceRepair) {
+                        is PersistenceRepair.Persist -> launcher.persistConfig(repair.config)
+                        PersistenceRepair.Clear -> launcher.clearPersistedConfig()
+                        null -> Unit
+                    }
+                    pendingPersistenceRepair = null
+                } catch (_: Exception) {
+                    scheduleNextRestart()
+                    return@synchronized TunnelReconcileResult.FAILED
+                }
+            }
+            val config = activeConfig ?: return@synchronized TunnelReconcileResult.IDLE
+            if (liveOwnedChild() != null) {
+                val lastRestart = lastRestartLaunchAtMillis
+                if (lastRestart != null && nowMillis() - lastRestart >= RESTART_BACKOFF_RESET_MILLIS) {
+                    resetRestartBackoff()
+                }
+                return@synchronized TunnelReconcileResult.HEALTHY
+            }
+            if (nowMillis() < nextRestartAtMillis) return@synchronized TunnelReconcileResult.WAITING
+            return@synchronized runCatching {
+                if (config.protection != null) launcher.armProtection(config)
+                ownedChild = launchWithProtection(config)
+                ownedChildConfig = config
+                lastRestartLaunchAtMillis = nowMillis()
                 scheduleNextRestart()
-                return@synchronized TunnelReconcileResult.FAILED
+                TunnelReconcileResult.RESTARTED
+            }.getOrElse {
+                discardExitedOwnedChild()
+                scheduleNextRestart()
+                TunnelReconcileResult.FAILED
             }
-        }
-        val config = activeConfig ?: return@synchronized TunnelReconcileResult.IDLE
-        if (liveOwnedChild() != null) {
-            val lastRestart = lastRestartLaunchAtMillis
-            if (lastRestart != null && nowMillis() - lastRestart >= RESTART_BACKOFF_RESET_MILLIS) {
-                resetRestartBackoff()
-            }
-            return@synchronized TunnelReconcileResult.HEALTHY
-        }
-        if (nowMillis() < nextRestartAtMillis) return@synchronized TunnelReconcileResult.WAITING
-        return@synchronized runCatching {
-            if (config.protection != null) launcher.armProtection(config)
-            ownedChild = launchWithProtection(config)
-            ownedChildConfig = config
-            lastRestartLaunchAtMillis = nowMillis()
-            scheduleNextRestart()
-            TunnelReconcileResult.RESTARTED
-        }.getOrElse {
-            discardExitedOwnedChild()
-            scheduleNextRestart()
-            TunnelReconcileResult.FAILED
+        } finally {
+            publishStateLocked()
         }
     }
 
-    fun state(): TunnelSupervisorState = synchronized(lock) {
-        if (liveOwnedChild() == null) TunnelSupervisorState.STOPPED else TunnelSupervisorState.RUNNING
+    fun state(): TunnelSupervisorState {
+        val snapshot = publishedState.get()
+        val child = snapshot.ownedChild
+        return if (child != null && runCatching(child::isAlive).getOrDefault(false)) {
+            TunnelSupervisorState.RUNNING
+        } else {
+            TunnelSupervisorState.STOPPED
+        }
     }
 
     /**
@@ -439,41 +488,41 @@ class SerializedTunnelSupervisor(
      * desired configuration (preserving WFP fail-closed protection when armed).
      */
     fun requestUnhealthyRestart(sessionId: String): Boolean = synchronized(lock) {
-        if (shuttingDown) return@synchronized false
-        if (activeConfig == null || diagnosticSessionId != sessionId) return@synchronized false
-        if (liveOwnedChild() == null) return@synchronized false
-        if (activeConfig?.protection != null || ownedChildConfig?.protection != null) {
-            runCatching(launcher::blockProtection)
-        }
-        val result = stopOwnedChild()
-        if (result == TunnelStopResult.StopRequested) {
-            return@synchronized false
-        }
-        nextRestartAtMillis = 0L
-        true
-    }
-
-    fun diagnosticsSnapshot(): TunnelDiagnosticSnapshot? = synchronized(lock) {
-        val desired = activeConfig ?: return@synchronized null
-        val child = liveOwnedChild()
-        val config = if (child != null) ownedChildConfig ?: desired else desired
-        if (diagnosticSessionId == null || diagnosticConfig != config) {
-            diagnosticConfig = config
-            diagnosticSessionId = MessageDigest.getInstance("SHA-256")
-                .digest(UUID.randomUUID().toString().toByteArray(UTF_8))
-                .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
-        }
-        TunnelDiagnosticSnapshot(diagnosticSessionId!!, child != null, config)
-    }
-
-    fun configurationDigest(): String? = synchronized(lock) {
-        val desiredConfig = activeConfig ?: return@synchronized null
-        val config = if (liveOwnedChild() != null) ownedChildConfig else desiredConfig
-        config?.canonicalJson?.toByteArray(UTF_8)?.let { bytes ->
-            MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { byte ->
-                (byte.toInt() and 0xff).toString(16).padStart(2, '0')
+        try {
+            if (shuttingDown) return@synchronized false
+            if (activeConfig == null || diagnosticSessionId != sessionId) return@synchronized false
+            if (liveOwnedChild() == null) return@synchronized false
+            if (activeConfig?.protection != null || ownedChildConfig?.protection != null) {
+                runCatching(launcher::blockProtection)
             }
+            val result = stopOwnedChild()
+            if (result == TunnelStopResult.StopRequested) {
+                return@synchronized false
+            }
+            nextRestartAtMillis = 0L
+            true
+        } finally {
+            publishStateLocked()
         }
+    }
+
+    fun diagnosticsSnapshot(): TunnelDiagnosticSnapshot? {
+        val snapshot = publishedState.get()
+        val desired = snapshot.activeConfig ?: return null
+        val sessionId = snapshot.diagnosticSessionId ?: return null
+        val child = snapshot.ownedChild
+        val alive = child != null && runCatching(child::isAlive).getOrDefault(false)
+        val config = if (alive) snapshot.ownedChildConfig ?: desired else desired
+        return TunnelDiagnosticSnapshot(sessionId, alive, config)
+    }
+
+    fun configurationDigest(): String? {
+        val snapshot = publishedState.get()
+        val desiredConfig = snapshot.activeConfig ?: return null
+        val child = snapshot.ownedChild
+        val alive = child != null && runCatching(child::isAlive).getOrDefault(false)
+        val config = if (alive) snapshot.ownedChildConfig ?: desiredConfig else desiredConfig
+        return sha256Hex(config.canonicalJson)
     }
 
     private fun persistCandidate(
@@ -656,18 +705,75 @@ class SerializedTunnelSupervisor(
         }
     }
 
+    private fun verifyOrRepairAlreadyRunningProtection(
+        config: ValidatedSingBoxConfig,
+        child: TunnelChild,
+    ) {
+        if (config.protection == null) {
+            if (launcher.protectionStatus() != ProtectionStatus.DISABLED) {
+                throw IOException("Selected-app protection rules are active while unguarded tunnel is running")
+            }
+            return
+        }
+        if (launcher.protectionStatus() == ProtectionStatus.ARMED) return
+        armProtection(config)
+        try {
+            awaitIdentityAndPermit(config, child)
+            check(child.isAlive()) { "Tunnel child exited during protection verification" }
+        } catch (failure: Exception) {
+            if (failure is InterruptedException) Thread.currentThread().interrupt()
+            runCatching(launcher::blockProtection)
+            logProtectionFailure("already-running-rearm", failure)
+            throw IOException("Selected-app protection could not be verified on active tunnel", failure)
+        }
+        if (launcher.protectionStatus() != ProtectionStatus.ARMED) {
+            runCatching(launcher::blockProtection)
+            throw IOException("Selected-app protection state remained inconsistent after re-arm")
+        }
+    }
+
+    private fun publishStateLocked() {
+        val desired = activeConfig
+        if (desired == null) {
+            diagnosticSessionId = null
+            diagnosticConfig = null
+        } else {
+            val childAlive = ownedChild?.let { runCatching(it::isAlive).getOrDefault(false) } == true
+            val config = if (childAlive) ownedChildConfig ?: desired else desired
+            if (diagnosticSessionId == null || diagnosticConfig != config) {
+                diagnosticConfig = config
+                diagnosticSessionId = sha256Hex(UUID.randomUUID().toString())
+            }
+        }
+        publishedState.set(
+            PublishedState(
+                ownedChild = ownedChild,
+                ownedChildConfig = ownedChildConfig,
+                activeConfig = activeConfig,
+                diagnosticSessionId = diagnosticSessionId,
+                diagnosticConfig = diagnosticConfig,
+            ),
+        )
+    }
+
     private fun syncStandingProtectionOnGuardedStart(updatedProtection: SelectedAppProtection?) {
         if (updatedProtection == null || standingProtection == null || standingProtection == updatedProtection) return
         val persisted = runCatching { launcher.persistStandingProtection(updatedProtection) }.isSuccess
         if (persisted) standingProtection = updatedProtection
     }
 
-    private fun logProtectionFailure(stage: String, failure: Throwable) {
+    private fun recordProtectionFailure(stage: String, failure: Throwable): String {
         val code = failure.message?.let { message ->
             Regex("(?:HRESULT 0x[0-9a-fA-F]+|WFP_MISSING_EXECUTABLE|[A-Z][A-Z0-9_]{3,})").find(message)?.value
         }
         val detail = code ?: failure.javaClass.simpleName
-        System.err.println("GATES protection $stage failed: $detail")
+        val message = "GATES protection $stage failed: $detail"
+        System.err.println(message)
+        return message
+    }
+
+    private fun logProtectionFailure(stage: String, failure: Throwable) {
+        recordProtectionFailure(stage, failure)
     }
 
     private fun resetRestartBackoff() {
@@ -684,8 +790,25 @@ class SerializedTunnelSupervisor(
     }
 }
 
-private const val RESTART_STOP_TIMEOUT_MILLIS = 5_000L
-private const val IDENTITY_READINESS_TIMEOUT_NANOS = 5_000_000_000L
+private fun sha256Hex(text: String): String =
+    MessageDigest.getInstance("SHA-256")
+        .digest(text.toByteArray(UTF_8))
+        .joinToString("") { byte -> (byte.toInt() and 0xff).toString(16).padStart(2, '0') }
+
+internal const val RESTART_STOP_TIMEOUT_MILLIS = 4_000L
+internal const val IDENTITY_READINESS_TIMEOUT_MILLIS = 5_000L
+internal const val IDENTITY_READINESS_TIMEOUT_NANOS = IDENTITY_READINESS_TIMEOUT_MILLIS * 1_000_000L
+internal const val MAX_START_TIMEOUT_BUDGET_LIMIT_MILLIS = 25_000L
+
+internal fun maxStartTimeoutBudgetMillis(): Long =
+    PREFLIGHT_TIMEOUT_MILLIS +
+        PREFLIGHT_CLEANUP_TIMEOUT_MILLIS +
+        RESTART_STOP_TIMEOUT_MILLIS +
+        STALE_MAX_STOP_WAIT_MILLIS +
+        SIDECAR_READY_TIMEOUT_MILLIS +
+        STALE_MAX_STOP_WAIT_MILLIS +
+        IDENTITY_READINESS_TIMEOUT_MILLIS
+
 private const val IDENTITY_RETRY_INITIAL_DELAY_MILLIS = 50L
 private const val IDENTITY_RETRY_MAX_DELAY_MILLIS = 250L
 private const val RESTART_BASE_DELAY_MILLIS = 1_000L

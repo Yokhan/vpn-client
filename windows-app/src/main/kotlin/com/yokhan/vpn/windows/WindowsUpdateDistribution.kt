@@ -5,6 +5,10 @@ import java.net.URI
 
 private val WINDOWS_UPDATE_SIGNER_PATTERN = Regex("[0-9A-F]{40}")
 
+internal const val GATES_UPDATE_DOWNLOADED_AND_LAUNCHED = "GATES_UPDATE_DOWNLOADED_AND_LAUNCHED"
+internal const val GATES_UPDATE_PAGE_OPENED = "GATES_UPDATE_PAGE_OPENED"
+internal const val GATES_UPDATE_OPEN_FAILED = "GATES_UPDATE_OPEN_FAILED"
+
 internal fun deliverWindowsUpdate(
     expectedSigner: String?,
     downloadPageUrl: String,
@@ -22,12 +26,25 @@ internal fun deliverWindowsUpdate(
             return RuntimeCommandResult(1, "The configured Windows download page must use HTTPS; no installer was downloaded or opened.")
         }
         val opened = openPage(downloadPageUrl)
-        return RuntimeCommandResult(
-            0,
-            "No trusted Windows installer signer is configured. No installer was downloaded or opened. " +
-                if (opened) "Download and install it manually from: $downloadPageUrl"
-                else "Open the configured download page and install manually: $downloadPageUrl",
-        )
+        return if (opened) {
+            RuntimeCommandResult(
+                0,
+                buildString {
+                    appendLine(GATES_UPDATE_PAGE_OPENED)
+                    append("No trusted Windows installer signer is configured. No installer was downloaded or opened. ")
+                    append("Download and install it manually from: $downloadPageUrl")
+                },
+            )
+        } else {
+            RuntimeCommandResult(
+                1,
+                buildString {
+                    appendLine(GATES_UPDATE_OPEN_FAILED)
+                    append("No trusted Windows installer signer is configured. No installer was downloaded or opened. ")
+                    append("Failed to open the configured download page: $downloadPageUrl")
+                },
+            )
+        }
     }
 
     val signer = expectedSigner.replace(" ", "").uppercase()
@@ -40,11 +57,23 @@ internal fun deliverWindowsUpdate(
             return RuntimeCommandResult(1, "The release page must use HTTPS; no installer was downloaded or opened.")
         }
         val opened = openPage(releaseUrl)
-        return RuntimeCommandResult(
-            0,
-            if (opened) "Update found, but no Windows asset was selected. Opened download page: $releaseUrl"
-            else "Update found, but no Windows asset was selected. Open the download page: $releaseUrl",
-        )
+        return if (opened) {
+            RuntimeCommandResult(
+                0,
+                buildString {
+                    appendLine(GATES_UPDATE_PAGE_OPENED)
+                    append("Update found, but no Windows asset was selected. Opened download page: $releaseUrl")
+                },
+            )
+        } else {
+            RuntimeCommandResult(
+                1,
+                buildString {
+                    appendLine(GATES_UPDATE_OPEN_FAILED)
+                    append("Update found, but no Windows asset was selected. Failed to open download page: $releaseUrl")
+                },
+            )
+        }
     }
 
     val extension = assetName.substringAfterLast('.', "").lowercase()
@@ -63,14 +92,27 @@ internal fun deliverWindowsUpdate(
         return verified
     }
     val opened = openInstaller(target)
-    return RuntimeCommandResult(
-        0,
-        buildString {
-            appendLine("Downloaded update: ${target.absolutePath}")
-            appendLine("Latest version: ${latestVersion.ifBlank { "unknown" }}")
-            append(if (opened) "Installer opened." else "Open the downloaded file manually.")
-        }.trim(),
-    )
+    return if (opened) {
+        RuntimeCommandResult(
+            0,
+            buildString {
+                appendLine(GATES_UPDATE_DOWNLOADED_AND_LAUNCHED)
+                appendLine("Downloaded update: ${target.absolutePath}")
+                appendLine("Latest version: ${latestVersion.ifBlank { "unknown" }}")
+                append("Installer opened.")
+            }.trim(),
+        )
+    } else {
+        RuntimeCommandResult(
+            1,
+            buildString {
+                appendLine(GATES_UPDATE_OPEN_FAILED)
+                appendLine("Downloaded update: ${target.absolutePath}")
+                appendLine("Latest version: ${latestVersion.ifBlank { "unknown" }}")
+                append("Failed to open the downloaded installer.")
+            }.trim(),
+        )
+    }
 }
 
 private fun isSecureWindowsDownloadPage(url: String): Boolean {

@@ -1,6 +1,10 @@
 package com.yokhan.gates.windows
 
 import java.io.File
+import java.nio.charset.Charset
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.Base64
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -177,5 +181,71 @@ class WindowsRuntimeServiceManagerTest {
         val clearIdx = script.indexOf("Remove-Item -LiteralPath (Join-Path \$serviceDir 'active.json')")
         val guardIdx = script.indexOf("if (-not \$false -and")
         assertTrue(clearIdx >= 0 && clearIdx < guardIdx)
+    }
+
+    @Test
+    fun installResetsScmFailureActionsBeforeStopAndKillAndRestoresAfterStartViaCommandRunner() {
+        val programFiles = Files.createTempDirectory("gates-pf-scm-").toFile()
+        try {
+            val installRoot = File(programFiles, "GATES").apply { mkdirs() }
+            val launcher = File(installRoot, "GATES.exe").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+            val svcDir = File(installRoot, "app/resources/gates-service").apply { mkdirs() }
+            val wrapper = File(svcDir, "Gates.Service.exe").apply { writeBytes("fake-winsw".toByteArray()) }
+            File(svcDir, "Gates.Service.jar").apply { writeBytes("fake-jar".toByteArray()) }
+            File(svcDir, "Gates.Service.xml").apply { writeText("<service/>") }
+            val wrapperHash = MessageDigest.getInstance("SHA-256")
+                .digest(wrapper.readBytes())
+                .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+            val recordedCommands = mutableListOf<List<String>>()
+            var decodedInstallScript = ""
+            val fakeClient = object : WindowsRuntimeControl {
+                override fun health() = RuntimeCommandResult(0, "STOPPED")
+                override fun startTunnel(configJson: String) = RuntimeCommandResult(0, "STARTED")
+                override fun stop() = RuntimeCommandResult(0, "STOPPED")
+            }
+            val manager = WindowsRuntimeServiceManager(
+                client = fakeClient,
+                launcherPathProvider = { launcher.absolutePath },
+                programFilesPath = programFiles.absolutePath,
+                pinnedWrapperSha256 = wrapperHash,
+                processRunner = { args, _, _ ->
+                    recordedCommands += args
+                    when (args.firstOrNull()) {
+                        "whoami.exe" -> RuntimeCommandResult(0, "\"DESKTOP\\user\",\"S-1-5-21-1-2-3-1001\"")
+                        "powershell.exe" -> {
+                            val wrapperCommand = args.last()
+                            val encoded = Regex("'-EncodedCommand','([A-Za-z0-9+/=]+)'")
+                                .find(wrapperCommand)
+                                ?.groupValues
+                                ?.get(1)
+                                ?: error("Expected -EncodedCommand in elevated PowerShell wrapper")
+                            decodedInstallScript = String(Base64.getDecoder().decode(encoded), Charset.forName("UTF-16LE"))
+                            RuntimeCommandResult(0, "GATES_SERVICE_STATE=start_requested")
+                        }
+                        else -> RuntimeCommandResult(1, "unexpected command: $args")
+                    }
+                },
+            )
+
+            val result = manager.install(allowSessionRestore = true, forceRestart = true)
+            assertEquals(0, result.exitCode, result.output)
+            assertTrue(recordedCommands.any { it.firstOrNull() == "whoami.exe" })
+            assertTrue(recordedCommands.any { it.firstOrNull() == "powershell.exe" })
+
+            val resetIdx = decodedInstallScript.indexOf("Invoke-GatesNative 'sc.exe' @('failure', 'GatesVpn', 'reset=', '0', 'actions=', '\"\"')")
+            val stopIdx = decodedInstallScript.indexOf("Invoke-GatesNative 'sc.exe' @('stop', 'GatesVpn')")
+            val killIdx = decodedInstallScript.indexOf("Invoke-GatesNative 'taskkill.exe' @('/T', '/F', '/PID'")
+            val startIdx = decodedInstallScript.indexOf("@('start')")
+            val restoreIdx = decodedInstallScript.indexOf("Invoke-GatesNative 'sc.exe' @('failure', 'GatesVpn', 'reset=', '3600', 'actions=', 'restart/10000')")
+
+            assertTrue(resetIdx >= 0, "Expected SCM failure reset command in install script")
+            assertTrue(stopIdx > resetIdx, "SCM failure reset must happen before sc.exe stop")
+            assertTrue(killIdx > stopIdx, "taskkill must happen after sc.exe stop")
+            assertTrue(startIdx > killIdx, "service start must happen after kill")
+            assertTrue(restoreIdx > startIdx, "SCM failure recovery must be restored after service starts cleanly")
+        } finally {
+            programFiles.deleteRecursively()
+        }
     }
 }
