@@ -244,14 +244,16 @@ class ConnectivityMonitorTest {
     }
 
     @Test
-    fun triggersBoundedSelfHealAfterConsecutiveSystemPathFailures() {
+    fun triggersBoundedSelfHealAfterConsecutiveSystemPathFailuresInTunOnlyMode() {
         var nowMono = 10_000L
         val healedSessions = mutableListOf<String>()
         var failSystem = true
+        val tunOnlyConfig = ValidatedSingBoxConfig("""{"inbounds":[{"type":"tun"}]}""")
         val monitor = ConnectivityMonitor(
-            snapshot = { TunnelDiagnosticSnapshot(session, true, config) },
+            snapshot = { TunnelDiagnosticSnapshot(session, true, tunOnlyConfig) },
             runner = { target, port ->
-                if (port != null || !failSystem) ConnectivityProbe(ProbeOutcome.SUCCESS, target, httpStatus = 204)
+                assertNull(port)
+                if (!failSystem) ConnectivityProbe(ProbeOutcome.SUCCESS, target, httpStatus = 204)
                 else ConnectivityProbe(ProbeOutcome.FAILURE, target, curlExit = 28)
             },
             history = ConnectivityHistory(Files.createTempDirectory("gates-self-heal")),
@@ -272,7 +274,7 @@ class ConnectivityMonitorTest {
         monitor.sample()
         assertEquals(listOf(session), healedSessions)
 
-        // A healthy probe resets consecutive failures; after cooldown, 2 new failures heal again.
+        // A healthy probe resets consecutive failures and backoff; after cooldown, 2 new failures heal again.
         failSystem = false
         nowMono += 60_000L
         monitor.sample()
@@ -281,6 +283,117 @@ class ConnectivityMonitorTest {
         assertEquals(listOf(session), healedSessions)
         monitor.sample()
         assertEquals(listOf(session, session), healedSessions)
+    }
+
+    @Test
+    fun doesNotRestartHealthyTunnelWhenDirectSystemProbeFails() {
+        var nowMono = 10_000L
+        val healedSessions = mutableListOf<String>()
+        var failProxy = false
+        val monitor = ConnectivityMonitor(
+            snapshot = { TunnelDiagnosticSnapshot(session, true, config) },
+            runner = { target, port ->
+                if (port == null) {
+                    // Direct ISP path blocked (e.g. Russia gstatic/youtube or bootstrap final="block").
+                    ConnectivityProbe(ProbeOutcome.FAILURE, target, curlExit = 28)
+                } else if (failProxy) {
+                    ConnectivityProbe(ProbeOutcome.FAILURE, target, curlExit = 28)
+                } else {
+                    ConnectivityProbe(ProbeOutcome.SUCCESS, target, httpStatus = 204)
+                }
+            },
+            history = ConnectivityHistory(Files.createTempDirectory("gates-ru-direct-blocked")),
+            monotonicMillis = { nowMono },
+            onUnhealthyTunnel = { healedSessions += it },
+            unhealthyFailureThreshold = 2,
+            unhealthyRestartCooldownMillis = 60_000L,
+        )
+
+        repeat(10) {
+            monitor.sample()
+            nowMono += 30_000L
+        }
+        assertEquals(emptyList(), healedSessions)
+
+        // A single proxy failure followed by a healthy proxy probe (even with direct probe failing)
+        // resets the consecutive failure counter and does not trigger a restart.
+        failProxy = true
+        monitor.sample()
+        failProxy = false
+        monitor.sample()
+        failProxy = true
+        monitor.sample()
+        assertEquals(emptyList(), healedSessions)
+    }
+
+    @Test
+    fun backsOffOfflineRestartsExponentiallyUntilTunnelRecovers() {
+        var nowMono = 10_000L
+        val session1 = "a".repeat(64)
+        val session2 = "b".repeat(64)
+        val session3 = "c".repeat(64)
+        var activeSession = session1
+        var proxyHealthy = false
+        val healedSessions = mutableListOf<String>()
+        val monitor = ConnectivityMonitor(
+            snapshot = { TunnelDiagnosticSnapshot(activeSession, true, config) },
+            runner = { target, port ->
+                if (port != null && proxyHealthy) {
+                    ConnectivityProbe(ProbeOutcome.SUCCESS, target, httpStatus = 204)
+                } else {
+                    ConnectivityProbe(ProbeOutcome.FAILURE, target, curlExit = 28)
+                }
+            },
+            history = ConnectivityHistory(Files.createTempDirectory("gates-offline-backoff")),
+            monotonicMillis = { nowMono },
+            onUnhealthyTunnel = { healedSessions += it },
+            unhealthyFailureThreshold = 2,
+            unhealthyRestartCooldownMillis = 60_000L,
+        )
+
+        // First restart after 2 consecutive offline failures.
+        monitor.sample()
+        assertEquals(emptyList(), healedSessions)
+        monitor.sample()
+        assertEquals(listOf(session1), healedSessions)
+
+        // Still offline after restart (new session): 1x base cooldown (60s) is no longer enough
+        // because unrecovered backoff doubles the cooldown to 120s.
+        activeSession = session2
+        nowMono += 60_000L
+        monitor.sample()
+        monitor.sample()
+        assertEquals(listOf(session1), healedSessions)
+
+        // At +120s (2x cooldown), 2nd restart is allowed; next cooldown backs off to 240s.
+        nowMono += 60_000L
+        monitor.sample()
+        assertEquals(listOf(session1, session2), healedSessions)
+
+        // At +180s (< 240s = 4x cooldown), still suppressed.
+        activeSession = session3
+        nowMono += 180_000L
+        monitor.sample()
+        monitor.sample()
+        assertEquals(listOf(session1, session2), healedSessions)
+
+        // At +240s (4x cooldown), 3rd restart is allowed.
+        nowMono += 60_000L
+        monitor.sample()
+        assertEquals(listOf(session1, session2, session3), healedSessions)
+
+        // A single healthy proxy probe (even while direct system probe fails) resets backoff to 1x.
+        nowMono += 10_000L
+        proxyHealthy = true
+        monitor.sample()
+        proxyHealthy = false
+
+        // After 1x base cooldown from the 3rd restart (60s total), 2 proxy failures heal again.
+        nowMono += 50_000L
+        monitor.sample()
+        assertEquals(listOf(session1, session2, session3), healedSessions)
+        monitor.sample()
+        assertEquals(listOf(session1, session2, session3, session3), healedSessions)
     }
 
     @Test

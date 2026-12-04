@@ -20,8 +20,8 @@ import java.io.File
 object XraySidecarPlatform {
 
     internal val PINNED_SHA256_BY_ABI: Map<String, String> = mapOf(
-        "arm64-v8a" to "ce8f18c44eb40cbd4563433109e0ede36c38b89c2fe71d1e583b4332ebefb622",
-        "x86_64" to "894651c1de4e2b9cb51775c13ed168e8c8148be7220d2b5db15a42362c5b3263",
+        "arm64-v8a" to BuildConfig.YOKHAN_PINNED_XRAY_SHA256_ARM64,
+        "x86_64" to BuildConfig.YOKHAN_PINNED_XRAY_SHA256_X86_64,
     )
 
     fun pinnedSha256ForAbi(

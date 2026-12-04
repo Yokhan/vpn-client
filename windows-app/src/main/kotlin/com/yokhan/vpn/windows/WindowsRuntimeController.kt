@@ -2673,15 +2673,40 @@ class WindowsRuntimeController(
     private fun stop(): RuntimeCommandResult {
         val config = readConfig()
         val roomNetStop = stopRoomNet()
-        val service = if (allowRuntimeServiceDelegation) {
-            runCatching { stopThroughRuntimeService() }.getOrElse { RuntimeCommandResult(1, "Service stop was not confirmed") }
-        } else RuntimeCommandResult(0, "")
+        val service = stopRuntimeServiceIfApplicable(config)
         val local = runCatching { stopLocalRuntime?.invoke(config) ?: stopManagedLocalRuntime(config, roomNetStop) }
             .getOrElse { RuntimeCommandResult(1, "Local runtime stop was not confirmed") }
         return RuntimeCommandResult(
             if (service.exitCode != 0) service.exitCode else local.exitCode,
             listOf(service.output, local.output).filter(String::isNotBlank).joinToString("\n"),
         )
+    }
+
+    private fun stopRuntimeServiceIfApplicable(config: WindowsAppConfig): RuntimeCommandResult {
+        if (!allowRuntimeServiceDelegation) return RuntimeCommandResult(0, "")
+        val isProxyMode = effectiveRuntimeMode(config) == "proxy" && runningRuntimeModeSummary() != "tun"
+        val serviceHealth = runCatching { runtimeService.health() }
+            .getOrElse { RuntimeCommandResult(1, "") }
+        val brokerConfirmedAbsent = serviceHealth.exitCode != 0 &&
+            runCatching { runtimeServiceInstalled() }.getOrNull() == false
+        if (brokerConfirmedAbsent) {
+            return RuntimeCommandResult(0, "")
+        }
+        val serviceResult = runCatching { stopThroughRuntimeService() }
+            .getOrElse { RuntimeCommandResult(1, "Service stop was not confirmed") }
+        if (serviceResult.exitCode == 0) return serviceResult
+        if (isProxyMode && serviceHealth.exitCode != 0 && !isServiceStopProtocolRejection(serviceResult)) {
+            return RuntimeCommandResult(0, "")
+        }
+        return serviceResult
+    }
+
+    private fun isServiceStopProtocolRejection(result: RuntimeCommandResult): Boolean {
+        val output = result.output
+        return output.contains("Runtime stop is still pending") ||
+            output.contains("Runtime did not acknowledge stop") ||
+            output.contains("GATES Runtime rejected") ||
+            output.contains("Invalid GATES Runtime response")
     }
 
     private fun stopManagedLocalRuntime(config: WindowsAppConfig, roomNetStop: RuntimeCommandResult): RuntimeCommandResult {

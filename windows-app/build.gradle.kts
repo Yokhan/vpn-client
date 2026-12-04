@@ -258,6 +258,111 @@ tasks.register("checkWindowsReleaseMetadata") {
     }
 }
 
+tasks.register("checkGatesStaticGuards") {
+    description = "Static anti-regression guards for CLI exit codes, installer SSOT version, and upgrade service preservation."
+    val mainKt = file("src/main/kotlin/com/yokhan/vpn/windows/Main.kt")
+    val bootstrapperCs = file("src/main/installer/GatesBootstrapper.cs")
+    val bootstrapperManifest = file("src/main/installer/GatesBootstrapper.manifest")
+    val mainWxs = file("src/main/jpackage/main.wxs")
+    val installCmd = file("tools/GATES-install.cmd")
+    inputs.files(mainKt, bootstrapperCs, bootstrapperManifest, mainWxs, installCmd)
+
+    doLast {
+        val mainKtText = decodeUtf8Strict(mainKt)
+        val cliStart = mainKtText.indexOf("""args.firstOrNull() == "--cli"""")
+            .takeIf { it >= 0 }
+            ?: mainKtText.indexOf("runCli(")
+        check(cliStart >= 0) { "Main.kt must contain --cli dispatch block" }
+        val blockStart = mainKtText.indexOf('{', cliStart).takeIf { it >= 0 } ?: cliStart
+        var braceDepth = 0
+        var blockEnd = mainKtText.length
+        for (i in blockStart until mainKtText.length) {
+            when (mainKtText[i]) {
+                '{' -> braceDepth++
+                '}' -> {
+                    braceDepth--
+                    if (braceDepth == 0) {
+                        blockEnd = i + 1
+                        break
+                    }
+                }
+            }
+        }
+        val cliBlock = mainKtText.substring(cliStart, blockEnd)
+        check(!Regex("""Runtime\.getRuntime\(\)\.halt\s*\(\s*0\s*\)""").containsMatchIn(cliBlock)) {
+            "Main.kt --cli dispatch must not call Runtime.getRuntime().halt(0); pass exitCode instead"
+        }
+        check(
+            Regex("""Runtime\.getRuntime\(\)\.halt\s*\(\s*exitCode\s*\)""").containsMatchIn(cliBlock) ||
+                Regex("""exitProcess\s*\(\s*exitCode\s*\)""").containsMatchIn(cliBlock),
+        ) {
+            "Main.kt --cli dispatch must propagate exitCode (e.g., Runtime.getRuntime().halt(exitCode))"
+        }
+
+        val staleVersionRegex = Regex("""(?<![0-9.])1\.9\.1(?:\.0)?(?![0-9.])""")
+        val bootstrapperCsText = decodeUtf8Strict(bootstrapperCs)
+        check(!staleVersionRegex.containsMatchIn(bootstrapperCsText)) {
+            "GatesBootstrapper.cs must not hardcode stale 1.9.1 version literals; use @GATES_VERSION@ / @GATES_VERSION_4@"
+        }
+        check(bootstrapperCsText.contains("@GATES_VERSION@") && bootstrapperCsText.contains("@GATES_VERSION_4@")) {
+            "GatesBootstrapper.cs must contain @GATES_VERSION@ and @GATES_VERSION_4@ placeholders"
+        }
+
+        val bootstrapperManifestText = decodeUtf8Strict(bootstrapperManifest)
+        check(!staleVersionRegex.containsMatchIn(bootstrapperManifestText)) {
+            "GatesBootstrapper.manifest must not hardcode stale 1.9.1 version literals; use @GATES_VERSION_4@"
+        }
+        check(bootstrapperManifestText.contains("@GATES_VERSION_4@")) {
+            "GatesBootstrapper.manifest must contain @GATES_VERSION_4@ placeholder"
+        }
+
+        val mainWxsText = decodeUtf8Strict(mainWxs)
+        check(Regex("""<Property\s+Id="GATES_KEEP_SERVICE"\s+Secure="yes"\s*/>""").containsMatchIn(mainWxsText)) {
+            "main.wxs must declare <Property Id=\"GATES_KEEP_SERVICE\" Secure=\"yes\" />"
+        }
+        val expectedCleanupGuard = """REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT GATES_KEEP_SERVICE"""
+        for (actionName in listOf("SetCleanupGatesOnUninstall", "CleanupGatesOnUninstall")) {
+            val actionMatch = Regex("""<Custom\s+Action="$actionName"[^>]*>([^<]+)</Custom>""").find(mainWxsText)
+            check(actionMatch != null) { "main.wxs is missing InstallExecuteSequence entry for $actionName" }
+            val condition = actionMatch.groupValues[1].trim()
+            check(condition == expectedCleanupGuard) {
+                "main.wxs $actionName condition must be '$expectedCleanupGuard', found '$condition'"
+            }
+        }
+
+        val msiUninstallLines = bootstrapperCsText.lines().mapIndexedNotNull { index, line ->
+            if (Regex("""["']/x\b""").containsMatchIn(line)) {
+                (index + 1) to line.trim()
+            } else {
+                null
+            }
+        }
+        check(msiUninstallLines.isNotEmpty()) {
+            "GatesBootstrapper.cs expected guarded /x fallback invocation was not found"
+        }
+        val unguardedBootstrapperUninstalls = msiUninstallLines.filter { (_, line) ->
+            !line.contains("GATES_KEEP_SERVICE=1")
+        }
+        check(unguardedBootstrapperUninstalls.isEmpty()) {
+            "GatesBootstrapper.cs must never invoke msiexec /x without GATES_KEEP_SERVICE=1:\n" +
+                unguardedBootstrapperUninstalls.joinToString("\n") { (lineNo, text) -> "  line $lineNo: $text" }
+        }
+
+        val installCmdText = decodeUtf8Strict(installCmd)
+        val unguardedCmdUninstalls = installCmdText.lines().mapIndexedNotNull { index, line ->
+            if (line.contains("msiexec.exe") && Regex("""(?:'|")/x(?:'|")|\s/x\s""").containsMatchIn(line) && !line.contains("GATES_KEEP_SERVICE=1")) {
+                "  line ${index + 1}: ${line.trim()}"
+            } else {
+                null
+            }
+        }
+        check(unguardedCmdUninstalls.isEmpty()) {
+            "GATES-install.cmd must never invoke msiexec /x without GATES_KEEP_SERVICE=1:\n" +
+                unguardedCmdUninstalls.joinToString("\n")
+        }
+    }
+}
+
 val forbiddenHubDownloadChannelTokens = listOf("/hub", "hub/gates")
 
 tasks.register("checkWindowsNoHubDownloadChannel") {
@@ -301,6 +406,7 @@ tasks.named("check") {
     dependsOn("checkWindowsUiUsesDesignTokens")
     dependsOn("checkWindowsTextEncoding")
     dependsOn("checkWindowsReleaseMetadata")
+    dependsOn("checkGatesStaticGuards")
     dependsOn("checkWindowsNoHubDownloadChannel")
 }
 
@@ -383,11 +489,18 @@ afterEvaluate {
 
     val bootstrapperSource = layout.projectDirectory.file("src/main/installer/GatesBootstrapper.cs").asFile
     val bootstrapperManifest = layout.projectDirectory.file("src/main/installer/GatesBootstrapper.manifest").asFile
+    val generatedInstallerDir = layout.buildDirectory.dir("generated/installer")
     val brandIcon = project.file("src/main/resources/branding/gates.ico")
     val msiDir = layout.buildDirectory.dir("compose/binaries/main/msi")
+    val windowsAssemblyVersion = if (windowsPackageVersion.count { it == '.' } == 2) {
+        "$windowsPackageVersion.0"
+    } else {
+        windowsPackageVersion
+    }
 
     tasks.named<org.jetbrains.compose.desktop.application.tasks.AbstractJPackageTask>("packageExe") {
         dependsOn("packageMsi")
+        inputs.property("windowsPackageVersion", windowsPackageVersion)
         inputs.file(bootstrapperSource)
         inputs.file(bootstrapperManifest)
         inputs.file(brandIcon)
@@ -403,6 +516,26 @@ afterEvaluate {
             if (targetInstaller.exists()) {
                 check(targetInstaller.delete()) { "Could not replace $targetInstaller" }
             }
+            val genDir = generatedInstallerDir.get().asFile
+            genDir.mkdirs()
+            val renderedSourceFile = File(genDir, "GatesBootstrapper.cs")
+            val renderedManifestFile = File(genDir, "GatesBootstrapper.manifest")
+            val renderedSource = decodeUtf8Strict(bootstrapperSource)
+                .replace("@GATES_VERSION_4@", windowsAssemblyVersion)
+                .replace("@GATES_VERSION@", windowsPackageVersion)
+            check(!renderedSource.contains("@GATES_VERSION")) {
+                "Unresolved @GATES_VERSION placeholder in generated GatesBootstrapper.cs"
+            }
+            renderedSourceFile.writeText(renderedSource, StandardCharsets.UTF_8)
+
+            val renderedManifest = decodeUtf8Strict(bootstrapperManifest)
+                .replace("@GATES_VERSION_4@", windowsAssemblyVersion)
+                .replace("@GATES_VERSION@", windowsPackageVersion)
+            check(!renderedManifest.contains("@GATES_VERSION")) {
+                "Unresolved @GATES_VERSION placeholder in generated GatesBootstrapper.manifest"
+            }
+            renderedManifestFile.writeText(renderedManifest, StandardCharsets.UTF_8)
+
             val cscCandidates = listOf(
                 File("C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe"),
                 File("C:\\Windows\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe"),
@@ -416,15 +549,16 @@ afterEvaluate {
                     "/target:winexe",
                     "/platform:x64",
                     "/optimize+",
+                    "/codepage:65001",
                     "/utf8output",
                     "/win32icon:${brandIcon.absolutePath}",
-                    "/win32manifest:${bootstrapperManifest.absolutePath}",
+                    "/win32manifest:${renderedManifestFile.absolutePath}",
                     "/reference:System.dll",
                     "/reference:System.Drawing.dll",
                     "/reference:System.Windows.Forms.dll",
                     "/resource:${msiFile.absolutePath},GATES.msi",
                     "/out:${targetInstaller.absolutePath}",
-                    bootstrapperSource.absolutePath,
+                    renderedSourceFile.absolutePath,
                 )
             }
             result.assertNormalExitValue()

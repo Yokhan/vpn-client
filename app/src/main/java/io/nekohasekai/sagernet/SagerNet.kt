@@ -1,4 +1,4 @@
-﻿package io.nekohasekai.sagernet
+package io.nekohasekai.sagernet
 
 import android.annotation.SuppressLint
 import android.app.*
@@ -24,6 +24,9 @@ import io.nekohasekai.sagernet.ktx.isOss
 import io.nekohasekai.sagernet.ktx.isPreview
 import io.nekohasekai.sagernet.ktx.runOnDefaultDispatcher
 import com.yokhan.gates.app.ui.MainActivity
+import com.yokhan.gates.app.ui.VpnRequestActivity
+import io.nekohasekai.sagernet.bg.VpnService
+import android.net.VpnService as AndroidVpnService
 import io.nekohasekai.sagernet.utils.*
 import kotlinx.coroutines.DEBUG_PROPERTY_NAME
 import kotlinx.coroutines.DEBUG_PROPERTY_VALUE_ON
@@ -224,8 +227,20 @@ class SagerNet : Application(),
 
         private fun startServiceBlocking() {
             DataStore.flushConfiguration()
+            val targetService = SagerConnection.serviceClass
+            if (targetService == VpnService::class.java &&
+                AndroidVpnService.prepare(application) != null
+            ) {
+                runCatching {
+                    application.startActivity(
+                        Intent(application, VpnRequestActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }.onFailure { Logs.w(it) }
+                return
+            }
             ContextCompat.startForegroundService(
-                application, Intent(application, SagerConnection.serviceClass)
+                application, Intent(application, targetService)
             )
         }
 

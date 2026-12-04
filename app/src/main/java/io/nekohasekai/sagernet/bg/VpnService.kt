@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.net.IpPrefix
 import android.net.NetworkCapabilities
 import android.net.ProxyInfo
@@ -12,6 +13,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.core.app.NotificationCompat
 import com.yokhan.gates.app.routing.RuCompatibilityClassifier
 import com.yokhan.gates.app.routing.VpnAppRoutePlanner
 import com.yokhan.gates.app.routing.WholeTrafficPolicy
@@ -112,17 +114,64 @@ class VpnService : BaseVpnService(),
     override fun createNotification(profileName: String) =
         ServiceNotification(this, profileName, "service-vpn")
 
+    private fun startMinimalForegroundNotification() {
+        SagerNet.updateNotificationChannels()
+        val notification = NotificationCompat.Builder(this, "service-vpn")
+            .setWhen(0)
+            .setContentTitle(getString(R.string.app_name))
+            .setOnlyAlertOnce(true)
+            .setContentIntent(SagerNet.configureIntent(this))
+            .setSmallIcon(R.drawable.ic_service_active)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .build()
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(
+                    ServiceNotification.notificationId,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED,
+                )
+            } else {
+                startForeground(ServiceNotification.notificationId, notification)
+            }
+        } catch (e: Exception) {
+            Logs.w("VpnService startForeground failed before stop", e)
+        }
+    }
+
+    private fun stopForegroundNotification() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(Service.STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (DataStore.serviceMode == Key.MODE_VPN) {
             if (prepare(this) != null) {
-                startActivity(
-                    Intent(
-                        this, VpnRequestActivity::class.java
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                )
+                startMinimalForegroundNotification()
+                runCatching {
+                    startActivity(
+                        Intent(
+                            this, VpnRequestActivity::class.java
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }.onFailure { Logs.w(it) }
+                val alreadyStopping = data.state == BaseService.State.Stopping
+                stopForegroundNotification()
+                stopRunner()
+                if (alreadyStopping) stopSelf(startId)
+                return Service.START_NOT_STICKY
             } else return super<BaseService.Interface>.onStartCommand(intent, flags, startId)
         }
+        startMinimalForegroundNotification()
+        val alreadyStopping = data.state == BaseService.State.Stopping
+        stopForegroundNotification()
         stopRunner()
+        if (alreadyStopping) stopSelf(startId)
         return Service.START_NOT_STICKY
     }
 

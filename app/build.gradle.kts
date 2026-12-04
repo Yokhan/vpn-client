@@ -123,6 +123,16 @@ android {
         buildConfigField("String", "YOKHAN_UPDATE_SIGNER_SHA256", quotedBuildConfigString(yokhanUpdateSignerSha256))
         buildConfigField("boolean", "YOKHAN_XHTTP_SIDECAR_ENABLED", yokhanXhttpSidecarEnabled.toString())
         buildConfigField("String", "YOKHAN_XRAY_VERSION", quotedBuildConfigString(yokhanXrayVersion))
+        buildConfigField(
+            "String",
+            "YOKHAN_PINNED_XRAY_SHA256_ARM64",
+            quotedBuildConfigString(pinnedAndroidXraySha256.getValue("arm64-v8a")),
+        )
+        buildConfigField(
+            "String",
+            "YOKHAN_PINNED_XRAY_SHA256_X86_64",
+            quotedBuildConfigString(pinnedAndroidXraySha256.getValue("x86_64")),
+        )
     }
     bundle {
         language {

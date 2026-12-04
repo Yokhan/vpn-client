@@ -1,6 +1,7 @@
 package io.nekohasekai.sagernet.bg.proto
 
 import io.nekohasekai.sagernet.BuildConfig
+import io.nekohasekai.sagernet.SagerNet
 import io.nekohasekai.sagernet.bg.GuardedProcessPool
 import io.nekohasekai.sagernet.database.ProxyEntity
 import io.nekohasekai.sagernet.fmt.buildConfig
@@ -11,10 +12,14 @@ import io.nekohasekai.sagernet.ktx.tryResumeWithException
 import kotlinx.coroutines.delay
 import libcore.Libcore
 import moe.matsuri.nb4a.net.LocalResolverImpl
+import java.io.File
+import java.util.UUID
 import kotlin.coroutines.suspendCoroutine
 
 class TestInstance(profile: ProxyEntity, val link: String, private val timeout: Int) :
     BoxInstance(profile) {
+
+    private var testXrayConfigDir: File? = null
 
     suspend fun doTest(): Int {
         return suspendCoroutine { c ->
@@ -42,12 +47,34 @@ class TestInstance(profile: ProxyEntity, val link: String, private val timeout: 
 
     override fun buildConfig() {
         config = buildConfig(profile, true)
+        if (profile.type == ProxyEntity.TYPE_CONFIG && XhttpSidecarBridge.entryHost(config.config) != null) {
+            val (sidecarPort, mappingPort) = allocateLoopbackPortPair()
+            val configDir = File(
+                SagerNet.application.cacheDir,
+                "xray-sidecar-test-${UUID.randomUUID()}",
+            )
+            testXrayConfigDir = configDir
+            startXhttpSidecarIfNeeded(
+                sidecarPort = sidecarPort,
+                mappingPort = mappingPort,
+                configDir = configDir,
+            )
+        }
     }
 
     override suspend fun loadConfig() {
         // don't call destroyAllJsi here
         if (BuildConfig.DEBUG) Logs.d(config.config)
         box = Libcore.newSingBoxInstance(config.config, LocalResolverImpl)
+    }
+
+    override fun close() {
+        try {
+            super.close()
+        } finally {
+            testXrayConfigDir?.deleteRecursively()
+            testXrayConfigDir = null
+        }
     }
 
 }

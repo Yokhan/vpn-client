@@ -147,6 +147,7 @@ try {
     $productCode = Get-MsiProperty -Database $database -Name 'ProductCode'
     $upgradeCode = Get-MsiProperty -Database $database -Name 'UpgradeCode'
     $restartManagerControl = Get-MsiProperty -Database $database -Name 'MSIRESTARTMANAGERCONTROL'
+    $secureCustomProperties = Get-MsiProperty -Database $database -Name 'SecureCustomProperties'
 
     if ($productName -ne 'GATES') {
         throw "Unexpected MSI ProductName '$productName'; expected 'GATES'."
@@ -160,14 +161,21 @@ try {
     if ($restartManagerControl -ine 'Disable') {
         throw "Unexpected MSIRESTARTMANAGERCONTROL '$restartManagerControl'; expected 'Disable'."
     }
+    $secureProps = @($secureCustomProperties -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ('GATES_KEEP_SERVICE' -notin $secureProps) {
+        throw "MSI SecureCustomProperties must include 'GATES_KEEP_SERVICE' (found '$secureCustomProperties')."
+    }
 
-    $seqView = $database.OpenView('SELECT Action, Sequence FROM InstallExecuteSequence')
+    $seqView = $database.OpenView('SELECT Action, Condition, Sequence FROM InstallExecuteSequence')
     $sequences = @{}
+    $conditions = @{}
     try {
         [void]$seqView.Execute()
         while ($null -ne ($seqRecord = $seqView.Fetch())) {
             try {
-                $sequences[$seqRecord.StringData(1)] = $seqRecord.IntegerData(2)
+                $actionName = $seqRecord.StringData(1)
+                $conditions[$actionName] = $seqRecord.StringData(2)
+                $sequences[$actionName] = $seqRecord.IntegerData(3)
             }
             finally {
                 [void][Runtime.InteropServices.Marshal]::ReleaseComObject($seqRecord)
@@ -177,7 +185,7 @@ try {
     finally {
         [void][Runtime.InteropServices.Marshal]::ReleaseComObject($seqView)
     }
-    foreach ($requiredAction in @('InstallInitialize', 'StopGatesRuntime', 'RemoveExistingProducts', 'StartGatesRuntime')) {
+    foreach ($requiredAction in @('InstallInitialize', 'StopGatesRuntime', 'RemoveExistingProducts', 'SetCleanupGatesOnUninstall', 'CleanupGatesOnUninstall', 'StartGatesRuntime')) {
         if (-not $sequences.ContainsKey($requiredAction)) {
             throw "MSI InstallExecuteSequence is missing required action '$requiredAction'."
         }
@@ -187,6 +195,15 @@ try {
     }
     if ($sequences['RemoveExistingProducts'] -le $sequences['InstallInitialize']) {
         throw "RemoveExistingProducts must run after InstallInitialize ($($sequences['RemoveExistingProducts']) <= $($sequences['InstallInitialize']))."
+    }
+    foreach ($cleanupAction in @('SetCleanupGatesOnUninstall', 'CleanupGatesOnUninstall')) {
+        $cleanupCondition = $conditions[$cleanupAction]
+        if (-not $cleanupCondition -or
+            $cleanupCondition -notmatch 'REMOVE\s*=\s*"ALL"' -or
+            $cleanupCondition -notmatch '\bNOT\s+UPGRADINGPRODUCTCODE\b' -or
+            $cleanupCondition -notmatch '\bNOT\s+GATES_KEEP_SERVICE\b') {
+            throw "MSI InstallExecuteSequence action '$cleanupAction' must guard uninstall cleanup with REMOVE=""ALL"" AND NOT UPGRADINGPRODUCTCODE AND NOT GATES_KEEP_SERVICE (found '$cleanupCondition')."
+        }
     }
 
     $fileLocations = Get-MsiFileLocations -Database $database

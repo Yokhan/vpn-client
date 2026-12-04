@@ -45,6 +45,8 @@
 
     <!-- Prevent Restart Manager from deferring locked GATES runtime files to post-reboot deletion. -->
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <!-- Allow bootstrapper/upgrade scripts to preserve GatesVpn service and standing protection during guarded /x cleanup. -->
+    <Property Id="GATES_KEEP_SERVICE" Secure="yes" />
 
     <Upgrade Id="$(var.JpProductUpgradeCode)">
       <UpgradeVersion
@@ -119,7 +121,7 @@
       Impersonate="no"
       Return="ignore" />
 
-    <!-- On full uninstall (not upgrade), disarm WFP protection, remove GatesVpn service, and clear persisted active tunnel state before files are deleted. -->
+    <!-- On full uninstall (not upgrade and not GATES_KEEP_SERVICE), disarm WFP protection, remove GatesVpn service, and clear persisted active tunnel state before files are deleted. -->
     <CustomAction
       Id="SetCleanupGatesOnUninstall"
       Property="CleanupGatesOnUninstall"
@@ -179,8 +181,8 @@
       <RemoveExistingProducts After="InstallInitialize" />
       <Custom Action="SetStopGatesRuntime" After="RemoveExistingProducts" />
       <Custom Action="StopGatesRuntime" After="SetStopGatesRuntime" />
-      <Custom Action="SetCleanupGatesOnUninstall" After="StopGatesRuntime">REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE</Custom>
-      <Custom Action="CleanupGatesOnUninstall" After="SetCleanupGatesOnUninstall">REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="SetCleanupGatesOnUninstall" After="StopGatesRuntime">REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT GATES_KEEP_SERVICE</Custom>
+      <Custom Action="CleanupGatesOnUninstall" After="SetCleanupGatesOnUninstall">REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT GATES_KEEP_SERVICE</Custom>
       <InstallExecute After="CleanupGatesOnUninstall" />
       <Custom Action="SetStartGatesRuntime" After="PublishProduct">NOT (REMOVE=&quot;ALL&quot;)</Custom>
       <Custom Action="StartGatesRuntime" After="SetStartGatesRuntime">NOT (REMOVE=&quot;ALL&quot;)</Custom>

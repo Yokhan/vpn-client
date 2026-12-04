@@ -14,14 +14,18 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("GATES")]
 [assembly: AssemblyCompany("Yokhan (Igor Nazarov)")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Yokhan (Igor Nazarov)")]
-[assembly: AssemblyVersion("1.9.1.0")]
-[assembly: AssemblyFileVersion("1.9.1.0")]
+[assembly: AssemblyVersion("@GATES_VERSION_4@")]
+[assembly: AssemblyFileVersion("@GATES_VERSION_4@")]
 
 namespace Gates.Installer
 {
     internal static class Program
     {
-        private const string InstallDir = @"C:\Program Files\GATES";
+        private static readonly string InstallDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            "GATES"
+        );
+        private const string UpgradeCode = "{33D7B058-0DA8-4ADA-9108-D4511DA47B21}";
         private const string DataDir = @"C:\ProgramData\GATES";
         private const string LogPath = @"C:\ProgramData\GATES\installer.log";
         private const string MsiLogPath = @"C:\ProgramData\GATES\installer-msi.log";
@@ -116,10 +120,24 @@ namespace Gates.Installer
                 if (reportStatus != null) reportStatus("Остановка службы и процессов GATES…");
                 StopGatesRuntimeAndProcesses();
 
-                if (reportStatus != null) reportStatus("Очистка конфликтующих и старых версий GATES…");
-                RemoveExistingGatesMsiRegistrations();
-                StopGatesRuntimeAndProcesses();
-                CleanBrokenInstallFiles();
+                List<string> existingProductCodes = FindInstalledGatesProductCodes();
+                bool hasMatchingUpgrade = HasMatchingUpgradeCode();
+                if (existingProductCodes.Count == 0)
+                {
+                    CleanBrokenInstallFiles();
+                }
+                else if (hasMatchingUpgrade)
+                {
+                    Log("Matching UpgradeCode detected; preferring standard MSI MajorUpgrade (/i) to preserve GatesVpn service and standing protection.");
+                }
+                else
+                {
+                    Log("Existing GATES MSI registrations do not match UpgradeCode; running guarded /x cleanup with GATES_KEEP_SERVICE=1.");
+                    if (reportStatus != null) reportStatus("Очистка конфликтующих и старых версий GATES…");
+                    RemoveExistingGatesMsiRegistrations();
+                    StopGatesRuntimeAndProcesses();
+                    CleanBrokenInstallFiles();
+                }
 
                 if (reportStatus != null) reportStatus("Распаковка установщика GATES…");
                 ExtractEmbeddedMsi(msiPath);
@@ -133,8 +151,25 @@ namespace Gates.Installer
                 );
                 Log("msiexec /i exit=" + installExit);
 
-                bool acceptedExit = installExit == 0 || installExit == 3010 || installExit == 1641 || installExit == 1638;
-                if (!acceptedExit)
+                if (!IsMsiSuccess(installExit) && (installExit == 1638 || FindInstalledGatesProductCodes().Count > 0))
+                {
+                    Log("Standard MSI /i failed (exit=" + installExit + "); falling back to guarded /x cleanup (GATES_KEEP_SERVICE=1) and retry /i.");
+                    if (reportStatus != null) reportStatus("Очистка конфликтующей версии GATES…");
+                    StopGatesRuntimeAndProcesses();
+                    RemoveExistingGatesMsiRegistrations();
+                    StopGatesRuntimeAndProcesses();
+                    CleanBrokenInstallFiles();
+
+                    if (reportStatus != null) reportStatus("Повторная установка файлов GATES…");
+                    installExit = RunProcessWait(
+                        "msiexec.exe",
+                        string.Format("/i \"{0}\" {1} /norestart MSIRESTARTMANAGERCONTROL=Disable /l*v \"{2}\"", msiPath, msiUi, MsiLogPath),
+                        300000
+                    );
+                    Log("msiexec /i retry exit=" + installExit);
+                }
+
+                if (!IsMsiSuccess(installExit))
                 {
                     RestoreServiceRecovery();
                     errorMessage = string.Format(
@@ -146,7 +181,7 @@ namespace Gates.Installer
                 }
 
                 List<string> missingBeforeRepair = FindMissingInstalledFiles();
-                if (installExit == 1638 || missingBeforeRepair.Count > 0)
+                if (missingBeforeRepair.Count > 0)
                 {
                     Log("Running msiexec /fa repair (installExit=" + installExit + ", missing=" + missingBeforeRepair.Count + ")");
                     if (reportStatus != null) reportStatus("Восстановление файлов приложения…");
@@ -157,6 +192,16 @@ namespace Gates.Installer
                         300000
                     );
                     Log("msiexec /fa exit=" + repairExit);
+                    if (!IsMsiSuccess(repairExit))
+                    {
+                        RestoreServiceRecovery();
+                        errorMessage = string.Format(
+                            "Восстановление файлов GATES завершилось с ошибкой Windows Installer (код {0}). Подробности: {1}",
+                            repairExit,
+                            LogPath
+                        );
+                        return repairExit != 0 ? repairExit : 1603;
+                    }
                 }
 
                 if (reportStatus != null) reportStatus("Проверка целостности установленных файлов…");
@@ -288,6 +333,78 @@ namespace Gates.Installer
             }
         }
 
+        private static bool IsMsiSuccess(int exitCode)
+        {
+            return exitCode == 0 || exitCode == 3010 || exitCode == 1641;
+        }
+
+        private static bool HasMatchingUpgradeCode()
+        {
+            string packedUpgradeCode = ToPackedGuid(UpgradeCode);
+            if (string.IsNullOrEmpty(packedUpgradeCode)) return false;
+
+            string[] paths = new[]
+            {
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UpgradeCodes\" + packedUpgradeCode,
+                @"Software\Microsoft\Installer\UpgradeCodes\" + packedUpgradeCode
+            };
+            RegistryHive[] hives = new[] { RegistryHive.LocalMachine, RegistryHive.CurrentUser };
+            RegistryView[] views = new[] { RegistryView.Registry64, RegistryView.Registry32 };
+
+            foreach (RegistryHive hive in hives)
+            {
+                foreach (RegistryView view in views)
+                {
+                    try
+                    {
+                        using (RegistryKey baseKey = RegistryKey.OpenBaseKey(hive, view))
+                        {
+                            foreach (string keyPath in paths)
+                            {
+                                using (RegistryKey key = baseKey.OpenSubKey(keyPath, false))
+                                {
+                                    if (key != null && key.GetValueNames().Length > 0)
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static string ToPackedGuid(string guid)
+        {
+            if (string.IsNullOrEmpty(guid)) return null;
+            string hex = guid.Replace("{", "").Replace("}", "").Replace("-", "").Trim().ToUpperInvariant();
+            if (hex.Length != 32) return null;
+
+            StringBuilder sb = new StringBuilder(32);
+            AppendReversed(sb, hex, 0, 8);
+            AppendReversed(sb, hex, 8, 4);
+            AppendReversed(sb, hex, 12, 4);
+            for (int i = 16; i < 32; i += 2)
+            {
+                sb.Append(hex[i + 1]);
+                sb.Append(hex[i]);
+            }
+            return sb.ToString();
+        }
+
+        private static void AppendReversed(StringBuilder sb, string source, int start, int length)
+        {
+            for (int i = start + length - 1; i >= start; i--)
+            {
+                sb.Append(source[i]);
+            }
+        }
+
         private static void RemoveExistingGatesMsiRegistrations()
         {
             List<string> productCodes = FindInstalledGatesProductCodes();
@@ -299,11 +416,11 @@ namespace Gates.Installer
 
             foreach (string code in productCodes)
             {
-                Log("Uninstalling existing GATES MSI product: " + code);
+                Log("Uninstalling existing GATES MSI product with GATES_KEEP_SERVICE=1: " + code);
                 StopGatesRuntimeAndProcesses();
                 int rc = RunProcessWait(
                     "msiexec.exe",
-                    string.Format("/x {0} /qn /norestart MSIRESTARTMANAGERCONTROL=Disable", code),
+                    string.Format("/x {0} /qn /norestart MSIRESTARTMANAGERCONTROL=Disable GATES_KEEP_SERVICE=1", code),
                     180000
                 );
                 Log("msiexec /x " + code + " exit=" + rc);
@@ -375,8 +492,8 @@ namespace Gates.Installer
 
         private static void CleanBrokenInstallFiles()
         {
-            // Only remove binary/runtime folders under C:\Program Files\GATES after all MSI entries
-            // have been uninstalled. User data (%APPDATA%\GATES and C:\ProgramData\GATES) is untouched.
+            // Only remove binary/runtime folders under InstallDir when no active MSI registration
+            // remains. User data (%APPDATA%\GATES and C:\ProgramData\GATES) is untouched.
             if (!Directory.Exists(InstallDir)) return;
             foreach (string subDir in new[] { "app", "runtime" })
             {
@@ -581,7 +698,7 @@ namespace Gates.Installer
 
                 _titleLabel = new Label
                 {
-                    Text = "Установка GATES 1.9.1",
+                    Text = "Установка GATES @GATES_VERSION@",
                     Font = new Font("Segoe UI Semibold", 12f),
                     ForeColor = Color.White,
                     Location = new Point(20, 18),

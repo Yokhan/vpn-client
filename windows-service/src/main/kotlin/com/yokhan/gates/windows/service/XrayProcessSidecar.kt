@@ -4,11 +4,14 @@ import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -148,19 +151,20 @@ internal class XrayProcessSidecar(
                 }
             }
             val configFile = paths.xhttpDirectory.resolve(RUNTIME_CONFIG_FILE)
+            val logFile = paths.xhttpDirectory.resolve(LOG_FILE)
             try {
                 Files.createDirectories(paths.xhttpDirectory)
                 writeConfigAtomically(configFile, spec.xrayConfigJson)
-                rotateLog(paths.xhttpDirectory.resolve(LOG_FILE))
             } catch (_: Exception) {
                 failure = SidecarFailure.CONFIG_WRITE_FAILED
                 currentState = XhttpSidecarState.FAILED
                 return SidecarStartResult.Failed(SidecarFailure.CONFIG_WRITE_FAILED)
             }
+            rotateLog(logFile)
             currentState = XhttpSidecarState.STARTING
             failure = null
             val started = try {
-                processFactory.start(paths.xrayExecutable, configFile, paths.xhttpDirectory.resolve(LOG_FILE))
+                processFactory.start(paths.xrayExecutable, configFile, logFile)
             } catch (_: Exception) {
                 failure = SidecarFailure.PROCESS_EXITED
                 currentState = XhttpSidecarState.FAILED
@@ -258,7 +262,7 @@ internal class XrayProcessSidecar(
             Files.writeString(temporary, json, UTF_8)
             try {
                 Files.move(temporary, file, ATOMIC_MOVE, REPLACE_EXISTING)
-            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+            } catch (_: AtomicMoveNotSupportedException) {
                 Files.move(temporary, file, REPLACE_EXISTING)
             }
         } finally {
@@ -266,8 +270,37 @@ internal class XrayProcessSidecar(
         }
     }
 
-    private fun rotateLog(file: Path) {
-        if (Files.isRegularFile(file) && Files.size(file) > MAX_LOG_BYTES) Files.delete(file)
+    internal fun rotateLog(file: Path, maxLogBytes: Long = MAX_LOG_BYTES) {
+        try {
+            if (!Files.isRegularFile(file) || Files.size(file) <= maxLogBytes) return
+        } catch (error: IOException) {
+            System.err.println(
+                "GATES Xray sidecar: could not inspect log ${file.fileName}: " +
+                    "${error.javaClass.simpleName}: ${error.message}",
+            )
+            return
+        }
+        val backup = file.resolveSibling("${file.fileName}.1")
+        try {
+            try {
+                Files.move(file, backup, ATOMIC_MOVE, REPLACE_EXISTING)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(file, backup, REPLACE_EXISTING)
+            }
+            return
+        } catch (moveError: IOException) {
+            try {
+                FileChannel.open(file, StandardOpenOption.WRITE).use { channel ->
+                    channel.truncate(0L)
+                }
+            } catch (truncateError: IOException) {
+                System.err.println(
+                    "GATES Xray sidecar: could not rotate locked log ${file.fileName} " +
+                        "(move=${moveError.javaClass.simpleName}, truncate=${truncateError.javaClass.simpleName}); " +
+                        "continuing in append mode",
+                )
+            }
+        }
     }
 }
 
@@ -292,7 +325,7 @@ private fun isLoopbackPortConnectable(port: Int): Boolean = try {
 private const val LOOPBACK = "127.0.0.1"
 private const val RUNTIME_CONFIG_FILE = "active.json"
 private const val LOG_FILE = "xray.log"
-private const val MAX_LOG_BYTES = 5L * 1024 * 1024
+internal const val MAX_LOG_BYTES = 5L * 1024 * 1024
 private const val READY_TIMEOUT_MILLIS = 6_000L
 private const val READY_POLL_MILLIS = 100L
 private const val READY_PROBE_TIMEOUT_MILLIS = 250

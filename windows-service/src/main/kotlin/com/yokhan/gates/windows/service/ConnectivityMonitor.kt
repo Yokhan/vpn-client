@@ -32,7 +32,8 @@ class ConnectivityMonitor(
     private var lastDeadSession: String? = null
     private var targetIndex = 0
     private var trackedHealthSessionId: String? = null
-    private var consecutiveSystemFailures = 0
+    private var consecutiveTunnelFailures = 0
+    private var consecutiveUnrecoveredRestarts = 0
     private var lastSelfHealMonotonicMillis: Long? = null
 
     // The reconcile thread may call this: no journal locks, file I/O or probes.
@@ -57,6 +58,10 @@ class ConnectivityMonitor(
                 if (current == null) {
                     history.endSession(poll.wall, poll.monotonic)
                     lastDeadSession = null
+                    trackedHealthSessionId = null
+                    consecutiveTunnelFailures = 0
+                    consecutiveUnrecoveredRestarts = 0
+                    lastSelfHealMonotonicMillis = null
                 } else if (!current.runtimeAlive && lastDeadSession != current.sessionId) {
                     val skipped = ConnectivityProbe(ProbeOutcome.UNAVAILABLE, DiagnosticTarget.GSTATIC)
                     recordObservation(ConnectivityObservation(
@@ -107,7 +112,9 @@ class ConnectivityMonitor(
     fun endSession() = safely {
         synchronized(lock) {
             trackedHealthSessionId = null
-            consecutiveSystemFailures = 0
+            consecutiveTunnelFailures = 0
+            consecutiveUnrecoveredRestarts = 0
+            lastSelfHealMonotonicMillis = null
             history.endSession(wallMillis(), monotonicMillis())
         }
     }
@@ -120,24 +127,44 @@ class ConnectivityMonitor(
         if (onUnhealthyTunnel == null || unhealthyFailureThreshold <= 0) return null
         if (trackedHealthSessionId != sessionId) {
             trackedHealthSessionId = sessionId
-            consecutiveSystemFailures = 0
+            consecutiveTunnelFailures = 0
         }
-        val anyPathFailed = systemResult.outcome == ProbeOutcome.FAILURE ||
-            proxyResult.outcome == ProbeOutcome.FAILURE
-        if (anyPathFailed) {
-            consecutiveSystemFailures += 1
-            if (consecutiveSystemFailures < unhealthyFailureThreshold) return null
-            val now = monotonicMillis()
-            val lastHeal = lastSelfHealMonotonicMillis
-            if (lastHeal != null && now - lastHeal < unhealthyRestartCooldownMillis) return null
-            lastSelfHealMonotonicMillis = now
-            consecutiveSystemFailures = 0
-            return sessionId
+        // When the loopback tunnel proxy probe succeeds, the VPN tunnel itself is verified
+        // healthy even if the direct system probe fails (e.g. ISP blocks direct gstatic/youtube
+        // or bootstrap final="block" is active).
+        val tunnelHealthy = proxyResult.outcome == ProbeOutcome.SUCCESS ||
+            (proxyResult.outcome == ProbeOutcome.UNAVAILABLE && systemResult.outcome == ProbeOutcome.SUCCESS)
+        if (tunnelHealthy) {
+            consecutiveTunnelFailures = 0
+            consecutiveUnrecoveredRestarts = 0
+            return null
         }
-        if (systemResult.outcome == ProbeOutcome.SUCCESS || proxyResult.outcome == ProbeOutcome.SUCCESS) {
-            consecutiveSystemFailures = 0
+        val tunnelFailed = proxyResult.outcome == ProbeOutcome.FAILURE ||
+            (proxyResult.outcome == ProbeOutcome.UNAVAILABLE && systemResult.outcome == ProbeOutcome.FAILURE)
+        if (!tunnelFailed) return null
+
+        consecutiveTunnelFailures += 1
+        if (consecutiveTunnelFailures < unhealthyFailureThreshold) return null
+        val now = monotonicMillis()
+        val lastHeal = lastSelfHealMonotonicMillis
+        val effectiveCooldown = effectiveSelfHealCooldownMillis()
+        if (lastHeal != null && now - lastHeal < effectiveCooldown) return null
+        lastSelfHealMonotonicMillis = now
+        consecutiveTunnelFailures = 0
+        consecutiveUnrecoveredRestarts = (consecutiveUnrecoveredRestarts + 1)
+            .coerceAtMost(MAX_UNHEALTHY_BACKOFF_SHIFT)
+        return sessionId
+    }
+
+    private fun effectiveSelfHealCooldownMillis(): Long {
+        if (unhealthyRestartCooldownMillis <= 0L) return 0L
+        val shift = consecutiveUnrecoveredRestarts.coerceIn(0, MAX_UNHEALTHY_BACKOFF_SHIFT)
+        val multiplier = 1L shl shift
+        return if (unhealthyRestartCooldownMillis > Long.MAX_VALUE / multiplier) {
+            Long.MAX_VALUE
+        } else {
+            unhealthyRestartCooldownMillis * multiplier
         }
-        return null
     }
 
     private fun observation(
@@ -164,6 +191,7 @@ class ConnectivityMonitor(
 
 private const val DEFAULT_UNHEALTHY_FAILURE_THRESHOLD = 2
 private const val DEFAULT_UNHEALTHY_RESTART_COOLDOWN_MILLIS = 60_000L
+private const val MAX_UNHEALTHY_BACKOFF_SHIFT = 4
 
 private fun diagnosticClock(): () -> Long {
     val origin = System.nanoTime()

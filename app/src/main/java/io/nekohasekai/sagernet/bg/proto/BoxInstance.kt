@@ -48,6 +48,15 @@ abstract class BoxInstance(
     companion object {
         private const val XHTTP_SIDECAR_PORT = 28080
         private const val XHTTP_MAPPING_PORT = 28081
+
+        internal fun allocateLoopbackPortPair(): Pair<Int, Int> {
+            val loopback = java.net.InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+            java.net.ServerSocket(0, 1, loopback).use { first ->
+                java.net.ServerSocket(0, 1, loopback).use { second ->
+                    return first.localPort to second.localPort
+                }
+            }
+        }
     }
 
     fun isInitialized(): Boolean {
@@ -70,11 +79,15 @@ abstract class BoxInstance(
      * the route is rewritten to a loopback SOCKS egress and an Xray child owns the transport.
      * Failing to start the child fails the connection instead of silently falling back.
      */
-    private fun startXhttpSidecarIfNeeded() {
+    protected fun startXhttpSidecarIfNeeded(
+        sidecarPort: Int = XHTTP_SIDECAR_PORT,
+        mappingPort: Int = XHTTP_MAPPING_PORT,
+        configDir: File = File(SagerNet.application.cacheDir, "xray-sidecar"),
+    ) {
         val plan = XhttpSidecarBridge.build(
             config.config,
-            XHTTP_SIDECAR_PORT,
-            XHTTP_MAPPING_PORT,
+            sidecarPort,
+            mappingPort,
         ) ?: return
         val supervisor = XraySidecarPlatform.createSupervisor(
             logger = { line ->
@@ -114,7 +127,6 @@ abstract class BoxInstance(
         } else {
             plan.spec
         }
-        val configDir = File(SagerNet.application.cacheDir, "xray-sidecar")
         val result = try {
             synchronized(xrayLifecycleLock) {
                 if (xrayClosed.get()) {

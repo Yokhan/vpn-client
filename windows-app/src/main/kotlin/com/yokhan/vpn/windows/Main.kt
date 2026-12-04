@@ -144,7 +144,7 @@ fun main(args: Array<String>) {
         val exitCode = runCli(args.drop(1))
         System.out.flush()
         System.err.flush()
-        Runtime.getRuntime().halt(0)
+        Runtime.getRuntime().halt(exitCode)
     }
 
     val launchedFromAutostart = qa == null && args.any { it.equals("--autostart", ignoreCase = true) }

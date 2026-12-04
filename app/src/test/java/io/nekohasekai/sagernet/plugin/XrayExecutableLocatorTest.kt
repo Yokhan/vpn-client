@@ -83,14 +83,37 @@ class XrayExecutableLocatorTest {
     @Test
     fun pinnedDigestsExistForAllSupportedAndroidAbis() {
         val platformClass = io.nekohasekai.sagernet.bg.proto.XraySidecarPlatform
-        assertEquals(
-            "ce8f18c44eb40cbd4563433109e0ede36c38b89c2fe71d1e583b4332ebefb622",
-            platformClass.pinnedSha256ForAbi("arm64-v8a"),
-        )
-        assertEquals(
-            "894651c1de4e2b9cb51775c13ed168e8c8148be7220d2b5db15a42362c5b3263",
-            platformClass.pinnedSha256ForAbi("x86_64"),
-        )
+        val sha256Pattern = Regex("^[0-9a-f]{64}$")
+        val arm64 = platformClass.pinnedSha256ForAbi("arm64-v8a")
+        val x8664 = platformClass.pinnedSha256ForAbi("x86_64")
+
+        assertEquals(io.nekohasekai.sagernet.BuildConfig.YOKHAN_PINNED_XRAY_SHA256_ARM64, arm64)
+        assertEquals(io.nekohasekai.sagernet.BuildConfig.YOKHAN_PINNED_XRAY_SHA256_X86_64, x8664)
+        assertTrue(sha256Pattern.matches(arm64.orEmpty()))
+        assertTrue(sha256Pattern.matches(x8664.orEmpty()))
         assertEquals(null, platformClass.pinnedSha256ForAbi("armeabi-v7a"))
+    }
+
+    @Test
+    fun pinnedDigestsMatchShippedJniLibsOnDisk() {
+        val jniLibsDir = listOf(
+            File("src/main/jniLibs"),
+            File("app/src/main/jniLibs"),
+        ).firstOrNull { it.isDirectory }
+            ?: error("Could not locate src/main/jniLibs from ${File(".").absolutePath}")
+
+        val pinned = io.nekohasekai.sagernet.bg.proto.XraySidecarPlatform.PINNED_SHA256_BY_ABI
+        assertEquals(setOf("arm64-v8a", "x86_64"), pinned.keys)
+
+        for ((abi, expectedSha256) in pinned) {
+            val binary = File(jniLibsDir, "$abi/${XrayExecutableLocator.BINARY_NAME}")
+            assertTrue(binary.isFile, "Expected shipped Xray binary at ${binary.absolutePath}")
+            val actualSha256 = XrayExecutableLocator.sha256(binary)
+            assertEquals(
+                expectedSha256,
+                actualSha256,
+                "XraySidecarPlatform.PINNED_SHA256_BY_ABI[$abi] drifted from ${binary.path}",
+            )
+        }
     }
 }
