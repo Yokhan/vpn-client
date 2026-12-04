@@ -14,17 +14,26 @@ internal object DashboardStateAdapter {
     fun from(
         serviceState: BaseService.State,
         profile: ProxyEntity?,
-        groupName: String,
+        groupName: String?,
         txRate: Long,
         rxRate: Long,
         latencyMs: Long?,
         connectedForMillis: Long,
         nowMillis: Long,
         connectionTestRunning: Boolean = false,
+        errorMessage: String? = null,
     ): DashboardState {
+        val normalizedError = errorMessage?.trim()?.takeIf { it.isNotEmpty() }
+        val baseStatus = serviceState.toSharedStatus()
+        val effectiveStatus = if (normalizedError != null && baseStatus == ConnectionStatus.Disconnected) {
+            ConnectionStatus.Error
+        } else {
+            baseStatus
+        }
+        val effectiveError = if (effectiveStatus == ConnectionStatus.Error) normalizedError else null
         return DashboardStateMapper.from(
             ConnectionSnapshot(
-                status = serviceState.toSharedStatus(),
+                status = effectiveStatus,
                 activeProfile = profile?.toProfileSummary(groupName),
                 traffic = TrafficSnapshot(
                     uploadBytesPerSecond = txRate.coerceAtLeast(0L),
@@ -33,10 +42,14 @@ internal object DashboardStateAdapter {
                     capturedAtMillis = nowMillis.coerceAtLeast(0L),
                 ),
                 connectedForMillis = connectedForMillis.coerceAtLeast(0L),
+                errorMessage = effectiveError,
             ),
-        ).copy(
-            isConnectionTestRunning = connectionTestRunning,
-        )
+        ).let { mapped ->
+            mapped.copy(
+                shouldAnimateSpace = mapped.shouldAnimateSpace || effectiveStatus == ConnectionStatus.Disconnecting,
+                isConnectionTestRunning = connectionTestRunning,
+            )
+        }
     }
 
     private fun BaseService.State.toSharedStatus(): ConnectionStatus {
@@ -49,13 +62,13 @@ internal object DashboardStateAdapter {
         }
     }
 
-    private fun ProxyEntity.toProfileSummary(groupName: String): ProfileSummary {
+    private fun ProxyEntity.toProfileSummary(groupName: String?): ProfileSummary {
         return ProfileSummary(
             id = id,
             name = displayName().orEmpty(),
             protocol = displayType().toVpnProtocol(),
             protocolLabel = displayType().ifBlank { VpnProtocol.Unknown.name.uppercase() },
-            subscriptionLabel = groupName,
+            subscriptionLabel = groupName?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 

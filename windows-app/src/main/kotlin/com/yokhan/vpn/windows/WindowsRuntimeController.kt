@@ -727,7 +727,15 @@ internal fun selectWindowsDnsProxyOutbound(
 ): String {
     val selected = activeRoute.trim().lowercase()
     if (selected.isNotBlank() && selected != "auto") return selected
-    return listOf("naive", "relay", "bridge", "nl-tcp").firstOrNull { it in availableTags } ?: "auto"
+    return listOf("xhttp", "naive", "relay", "bridge", "nl-tcp").firstOrNull { it in availableTags } ?: "auto"
+}
+
+internal fun detectWindowsTelemetryRoute(logText: String): String {
+    val pattern = Regex(
+        "outbound/[^\\r\\n\\[]+\\[(xhttp|bridge|relay|naive|hy2|nl-tcp|se-hy2)]",
+        RegexOption.IGNORE_CASE,
+    )
+    return pattern.findAll(logText).lastOrNull()?.groupValues?.get(1)?.lowercase().orEmpty()
 }
 
 internal fun buildWindowsTunAddressCleanupScript(interfaceName: String, addresses: List<String>): String {
@@ -817,6 +825,7 @@ class WindowsRuntimeController(
     private val generatedModeFile = File(runtimeDir, "generated-mode.txt")
     private val pidFile = File(runtimeDir, "sing-box.pid")
     private val processStateFile = File(runtimeDir, "process-state.json")
+    private val tunnelSessionFile = File(runtimeDir, "tunnel-session.json")
     private val systemProxyStateFile = File(runtimeDir, "system-proxy-before.json")
     private val roomNetPidFile = File(runtimeDir, "roomnet.pid")
     private val roomNetStateFile = File(runtimeDir, "roomnet-state.json")
@@ -836,15 +845,55 @@ class WindowsRuntimeController(
         if (!appConfigFile.isFile) {
             writeConfig(WindowsAppConfig())
         }
-        val json = profileStore.readText(appConfigFile, StandardCharsets.UTF_8)
-        val source = runCatching { JsonParser.parseString(json).asJsonObject }.getOrNull()
-        val configJson = source?.let {
-            if (migrateWindowsConfigEndpoints(it)) gson.toJson(it) else json
-        } ?: json
-        if (configJson != json) {
-            profileStore.writeAtomic(appConfigFile, configJson.toByteArray(StandardCharsets.UTF_8))
+        val json = runCatching { profileStore.readText(appConfigFile, StandardCharsets.UTF_8) }.getOrNull()
+        val parsed = json?.let { raw ->
+            runCatching {
+                val element = JsonParser.parseString(raw)
+                require(element.isJsonObject) { "app-config.json root must be a JSON object" }
+                val source = element.asJsonObject
+                val configJson = if (migrateWindowsConfigEndpoints(source)) gson.toJson(source) else raw
+                val decoded = requireNotNull(gson.fromJson(configJson, WindowsAppConfig::class.java)) {
+                    "app-config.json decoded to null"
+                }
+                if (configJson != raw) {
+                    profileStore.writeAtomic(appConfigFile, configJson.toByteArray(StandardCharsets.UTF_8))
+                }
+                source to normalizeConfig(decoded)
+            }.getOrNull()
         }
-        val normalized = normalizeConfig(gson.fromJson(configJson, WindowsAppConfig::class.java))
+        if (parsed == null) {
+            return recoverCorruptAppConfig()
+        }
+        return resolveConfigDefaults(parsed.first, parsed.second)
+    }
+
+    private fun recoverCorruptAppConfig(): WindowsAppConfig = profileStore.transaction {
+        val currentRaw = runCatching {
+            if (appConfigFile.isFile) profileStore.readText(appConfigFile, StandardCharsets.UTF_8) else null
+        }.getOrNull()
+        val stillValid = currentRaw?.let { raw ->
+            runCatching {
+                val element = JsonParser.parseString(raw)
+                if (!element.isJsonObject) return@runCatching null
+                val decoded = gson.fromJson(raw, WindowsAppConfig::class.java) ?: return@runCatching null
+                element.asJsonObject to normalizeConfig(decoded)
+            }.getOrNull()
+        }
+        if (stillValid != null) {
+            return@transaction resolveConfigDefaults(stillValid.first, stillValid.second)
+        }
+        if (appConfigFile.isFile) {
+            val backup = File(appDir, "app-config.json.corrupt-${System.currentTimeMillis()}.bak")
+            runCatching {
+                profileStore.writeAtomic(backup, appConfigFile.readBytes())
+            }
+        }
+        val clean = WindowsAppConfig()
+        writeConfig(clean)
+        clean
+    }
+
+    private fun resolveConfigDefaults(source: JsonObject?, normalized: WindowsAppConfig): WindowsAppConfig {
         val defaults = WindowsAppConfig()
         return normalized.copy(
             systemProxyEnabled = if (source?.has("systemProxyEnabled") == true) {
@@ -916,6 +965,12 @@ class WindowsRuntimeController(
     fun writeConfig(config: WindowsAppConfig) {
         ensureDirs()
         profileStore.writeAtomic(appConfigFile, gson.toJson(config).toByteArray(StandardCharsets.UTF_8))
+    }
+
+    fun setAutoUploadRecoveryReports(enabled: Boolean): WindowsAppConfig = profileStore.transaction {
+        val updated = readConfig().copy(autoUploadRecoveryReports = enabled)
+        writeConfig(updated)
+        updated
     }
 
     fun sessionState(): WindowsSessionState {
@@ -2449,7 +2504,13 @@ class WindowsRuntimeController(
             if (syncResult != null) {
                 steps += "import-app exit=${syncResult.exitCode}"
                 if (syncResult.exitCode != 0 && (!rawConfigFile.isFile || isBootstrapSeedOrExpired(config))) {
-                    return RuntimeCommandResult(syncResult.exitCode, steps.joinToString("\n") + "\n" + syncResult.output)
+                    return RuntimeCommandResult(
+                        exitCode = syncResult.exitCode,
+                        output = steps.joinToString("\n") + "\n" + syncResult.output,
+                        recoveryFailureStage = syncResult.recoveryFailureStage,
+                        accessFailure = syncResult.accessFailure,
+                        accessPending = syncResult.accessPending,
+                    )
                 }
             }
         }
@@ -2470,7 +2531,13 @@ class WindowsRuntimeController(
             val signedIn = login()
             steps += "login exit=${signedIn.exitCode}"
             if (signedIn.exitCode != 0) {
-                return RuntimeCommandResult(signedIn.exitCode, steps.joinToString("\n") + "\n" + signedIn.output)
+                return RuntimeCommandResult(
+                    exitCode = signedIn.exitCode,
+                    output = steps.joinToString("\n") + "\n" + signedIn.output,
+                    recoveryFailureStage = signedIn.recoveryFailureStage,
+                    accessFailure = signedIn.accessFailure,
+                    accessPending = signedIn.accessPending,
+                )
             }
             config = readConfig()
         }
@@ -2478,7 +2545,13 @@ class WindowsRuntimeController(
             val imported = importSubscription()
             steps += "import-sub exit=${imported.exitCode}"
             if (imported.exitCode != 0) {
-                return RuntimeCommandResult(imported.exitCode, steps.joinToString("\n") + "\n" + imported.output)
+                return RuntimeCommandResult(
+                    exitCode = imported.exitCode,
+                    output = steps.joinToString("\n") + "\n" + imported.output,
+                    recoveryFailureStage = imported.recoveryFailureStage,
+                    accessFailure = imported.accessFailure,
+                    accessPending = imported.accessPending,
+                )
             }
         }
         val selectedRoute = readConfig().activeRoute
@@ -2842,8 +2915,13 @@ class WindowsRuntimeController(
         }
         val startedAt = when {
             localRunning -> process?.info()?.startInstant()?.orElse(null)?.toEpochMilli()
-            serviceRunning -> generatedConfigFile.takeIf { it.isFile }?.lastModified()?.takeIf { it > 0L }
-            else -> null
+            serviceRunning -> readTunnelSessionStartedAtMillis()
+                ?: serviceRuntimeProcessStartMillis()?.also { recordTunnelSessionStart(it, preserveExisting = true) }
+                ?: System.currentTimeMillis().also { recordTunnelSessionStart(it, preserveExisting = true) }
+            else -> {
+                if (tunnelSessionFile.isFile) clearTunnelSessionStart()
+                null
+            }
         }
         val effectiveMode = when {
             serviceRunning -> "tun-service"
@@ -2859,6 +2937,44 @@ class WindowsRuntimeController(
             startedAtEpochMillis = startedAt,
         )
     }
+
+    private fun readTunnelSessionStartedAtMillis(): Long? = runCatching {
+        if (!tunnelSessionFile.isFile) return@runCatching null
+        val root = JsonParser.parseString(profileStore.readText(tunnelSessionFile, StandardCharsets.UTF_8)).asJsonObject
+        root.get("startedAtEpochMillis")?.asLong?.takeIf { it > 0L }
+    }.getOrNull()
+
+    private fun recordTunnelSessionStart(
+        startedAtEpochMillis: Long = System.currentTimeMillis(),
+        preserveExisting: Boolean = false,
+    ) {
+        if (preserveExisting && readTunnelSessionStartedAtMillis() != null) return
+        val payload = JsonObject().apply {
+            addProperty("startedAtEpochMillis", startedAtEpochMillis)
+        }
+        runCatching {
+            profileStore.writeAtomic(tunnelSessionFile, gson.toJson(payload).toByteArray(StandardCharsets.UTF_8))
+        }
+    }
+
+    private fun clearTunnelSessionStart() {
+        runCatching { tunnelSessionFile.delete() }
+    }
+
+    private fun serviceRuntimeProcessStartMillis(): Long? = runCatching {
+        val serviceRoot = serviceDataDir.absolutePath.lowercase()
+        ProcessHandle.allProcesses()
+            .filter { handle ->
+                val cmd = handle.info().command().orElse("").lowercase()
+                cmd.endsWith("\\sing-box.exe") && (cmd.startsWith(serviceRoot) || cmd.contains("\\gates\\"))
+            }
+            .findFirst()
+            .orElse(null)
+            ?.info()
+            ?.startInstant()
+            ?.orElse(null)
+            ?.toEpochMilli()
+    }.getOrNull()
 
     private fun generatedRuntimeModeSummary(): String =
         if (generatedModeFile.isFile) {
@@ -2882,7 +2998,7 @@ class WindowsRuntimeController(
     private fun runtimeHelperSummary(): String =
         if (runtimeService.health().exitCode == 0) "running" else "not running"
 
-    private fun startThroughRuntimeService(): RuntimeCommandResult {
+    private fun startThroughRuntimeService(preserveSessionTimer: Boolean = false): RuntimeCommandResult {
         val prepared = prepareRuntimeService()
         if (prepared.exitCode != 0) return prepared
         if (!generatedConfigFile.isFile) return RuntimeCommandResult(1, "Missing generated TUN config.")
@@ -2900,7 +3016,11 @@ class WindowsRuntimeController(
             parseWindowsProtectionState(runtimeService.protectionStatus()) != WindowsProtectionState.ARMED) {
             return RuntimeCommandResult(1, "GATES_PROTECTION_NOT_ARMED")
         }
-        return mergeRuntimeServiceResults(prepared, requireRuntimeStartAcknowledgement(result))
+        val merged = mergeRuntimeServiceResults(prepared, requireRuntimeStartAcknowledgement(result))
+        if (merged.exitCode == 0) {
+            recordTunnelSessionStart(preserveExisting = preserveSessionTimer)
+        }
+        return merged
     }
 
     private fun setKillSwitch(value: String?): RuntimeCommandResult {
@@ -2943,6 +3063,7 @@ class WindowsRuntimeController(
         if (!rawConfigFile.isFile || !generatedConfigFile.isFile) {
             return RuntimeCommandResult(1, "GATES_PROTECTION_STOP_FIRST")
         }
+        val previousSessionStart = readTunnelSessionStartedAtMillis()
         val stopped = stopThroughRuntimeService()
         if (stopped.exitCode != 0) {
             return RuntimeCommandResult(1, "GATES_PROTECTION_STOP_FIRST: ${stopped.output}".trim())
@@ -2952,12 +3073,14 @@ class WindowsRuntimeController(
             if (currentConfig.killSwitchEnabled) {
                 runCatching { runtimeService.armProtection(windowsProtectionPayloadJson(currentConfig)) }
             }
-            startThroughRuntimeService()
+            if (previousSessionStart != null) recordTunnelSessionStart(previousSessionStart)
+            startThroughRuntimeService(preserveSessionTimer = true)
             return syncResult
         }
         writeConfig(updated)
         val generated = generateConfig()
-        val restarted = if (generated.exitCode == 0) startThroughRuntimeService() else generated
+        if (previousSessionStart != null) recordTunnelSessionStart(previousSessionStart)
+        val restarted = if (generated.exitCode == 0) startThroughRuntimeService(preserveSessionTimer = true) else generated
         if (restarted.exitCode != 0) {
             writeConfig(currentConfig)
             generateConfig()
@@ -3058,7 +3181,11 @@ class WindowsRuntimeController(
         val result = runtimeService.stop().let {
             requireRuntimeStopAcknowledgement(it)
         }
-        return mergeRuntimeServiceResults(RuntimeCommandResult(0, ""), result)
+        val merged = mergeRuntimeServiceResults(RuntimeCommandResult(0, ""), result)
+        if (merged.exitCode == 0) {
+            clearTunnelSessionStart()
+        }
+        return merged
     }
 
     private fun mergeRuntimeServiceResults(
@@ -3353,7 +3480,7 @@ class WindowsRuntimeController(
             if (generated.exitCode != 0) generated
             else if (serviceNeedsApply) {
                 applyAttempted = true
-                val applied = startThroughRuntimeService()
+                val applied = startThroughRuntimeService(preserveSessionTimer = true)
                 RuntimeCommandResult(applied.exitCode, listOf(message, generated.output, applied.output).joinToString("\n"))
             } else {
                 if (allowRuntimeServiceDelegation && !brokerConfirmedAbsent && updated.killSwitchEnabled) {
@@ -4348,14 +4475,43 @@ class WindowsRuntimeController(
     private fun reportTelemetryRoute(config: WindowsAppConfig): String {
         if (config.activeRoute != "auto") return config.activeRoute
         val state = readProcessState()
-        val logs = listOf("out_log", "err_log")
-            .mapNotNull { key -> state[key]?.let(::File) }
-            .filter(File::isFile)
-            .joinToString("\n") { file ->
-                runCatching { file.readText(StandardCharsets.UTF_8).takeLast(64 * 1024) }
-                    .getOrDefault("")
-            }
-        return detectWindowsRuntimeRoute(logs)
+        val logFiles = buildList {
+            listOf("out_log", "err_log").mapNotNull { key -> state[key]?.let(::File) }.forEach(::add)
+            add(File(serviceDataDir, "service.log"))
+            add(File(serviceDataDir, "Logs\\Gates.Service.err.log"))
+        }.distinctBy { it.absolutePath.lowercase() }.filter(File::isFile)
+        val logs = logFiles.joinToString("\n") { file ->
+            readLogTailUtf8(file, maxBytes = 64 * 1024)
+        }
+        val detectedFromLogs = detectWindowsTelemetryRoute(logs)
+        if (detectedFromLogs.isNotBlank()) return detectedFromLogs
+        return detectAutoRouteFromGeneratedConfig()
+    }
+
+    private fun detectAutoRouteFromGeneratedConfig(): String {
+        if (!generatedConfigFile.isFile) return ""
+        return runCatching {
+            val root = JsonParser.parseString(
+                profileStore.readText(generatedConfigFile, StandardCharsets.UTF_8),
+            ).asJsonObject
+            val knownRoutes = setOf("xhttp", "bridge", "relay", "naive", "hy2", "nl-tcp", "se-hy2")
+            val autoDefault = root.getAsJsonArray("outbounds")
+                ?.firstOrNull { el -> el.isJsonObject && el.asJsonObject.get("tag")?.asString == "auto" }
+                ?.asJsonObject
+                ?.get("default")
+                ?.asString
+                ?.trim()
+                ?.lowercase()
+                ?.takeIf { it in knownRoutes }
+            if (autoDefault != null) return@runCatching autoDefault
+            root.getAsJsonObject("route")
+                ?.get("final")
+                ?.asString
+                ?.trim()
+                ?.lowercase()
+                ?.takeIf { it in knownRoutes }
+                .orEmpty()
+        }.getOrDefault("")
     }
 
     private fun applyPhysicalBind(

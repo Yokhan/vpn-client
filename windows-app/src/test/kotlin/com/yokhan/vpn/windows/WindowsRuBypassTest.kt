@@ -42,6 +42,23 @@ class WindowsRuBypassTest {
     }
 
     @Test
+    fun killSwitchDisablesRuDomainAndDnsBypassRules() {
+        val config = WindowsAppConfig(
+            enableRuBypass = true,
+            wholeTrafficMode = false,
+            killSwitchEnabled = true,
+            appProxyProcessPaths = listOf("C:\\Apps\\Browser\\browser.exe"),
+        )
+        assertEquals(emptyList(), windowsRuBypassRouteRules(config))
+
+        val dns = JsonParser.parseString(
+            """{"servers":[{"tag":"proxy-dns","type":"tcp","server":"1.1.1.1"},{"tag":"direct-dns","type":"udp","server":"77.88.8.8"}],"rules":[{"domain_suffix":["ru"],"server":"direct-dns"}]}""",
+        ).asJsonObject
+        applyWindowsRuDnsRules(dns, config)
+        assertEquals(0, dns.getAsJsonArray("rules").size())
+    }
+
+    @Test
     fun lanAndLoopbackExclusionRulesRespectToggle() {
         val withLanBypass = effectiveTunExcludeAddresses(WindowsAppConfig(bypassLan = true))
         assertTrue("192.168.0.0/16" in withLanBypass)

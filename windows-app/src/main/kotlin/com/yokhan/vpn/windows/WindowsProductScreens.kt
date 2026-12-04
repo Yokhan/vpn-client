@@ -597,8 +597,6 @@ internal fun WindowsSettingsScreen(
                 DiagnosticsAndShortcutsCards(colors, typography)
             } else null,
         ) { colors, typography ->
-            if (statusMessage.isNotBlank()) YokhanBody(statusMessage, colors, typography)
-
             YokhanRouteCard("Аккаунт и подписка", colors, typography) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1042,12 +1040,6 @@ internal fun WindowsAppRoutingScreen(
             fullWidthContent = wideDesktop,
             companionContent = null,
         ) { colors, typography ->
-            if (message.isNotBlank()) {
-                item(key = "routing-message") {
-                    YokhanBody(message, colors, typography)
-                }
-            }
-
             if (busy && !refreshingProcesses) {
                 item(key = "routing-pending-status") {
                     ProductStatus(
@@ -1594,6 +1586,7 @@ internal fun WindowsBugReportScreen(
     busy: Boolean,
     modifier: Modifier = Modifier,
     statusMessage: String = "",
+    bottomInsetPaddingDp: Int = 64,
 ) {
     YokhanRouteFrame(
         title = "Отчёт об ошибке",
@@ -1601,9 +1594,9 @@ internal fun WindowsBugReportScreen(
         spaceActive = spaceActive,
         onMenuClick = onDismiss,
         onBack = onDismiss,
+        bottomInsetPaddingDp = bottomInsetPaddingDp,
         modifier = modifier,
     ) { colors, typography ->
-        if (statusMessage.isNotBlank()) YokhanBody(statusMessage, colors, typography)
         YokhanRouteCard("Сообщение", colors, typography) {
             ProductTextInput(
                 value = message,

@@ -3,12 +3,13 @@ package com.yokhan.gates.app.ui
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
-import android.graphics.drawable.Drawable
 import android.os.Bundle
 import android.provider.Settings
 import android.text.TextUtils
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
@@ -23,6 +24,7 @@ import com.yokhan.gates.app.routing.RuCompatibilityClassifier
 import com.yokhan.gates.shared.ui.design.YokhanPalette
 import com.yokhan.gates.shared.ui.design.YokhanTypography
 import com.yokhan.gates.shared.ui.route.YokhanBody
+import com.yokhan.gates.shared.ui.route.yokhanOutlinedSurface
 import io.nekohasekai.sagernet.BuildConfig
 import io.nekohasekai.sagernet.R
 import io.nekohasekai.sagernet.SagerNet
@@ -30,6 +32,7 @@ import io.nekohasekai.sagernet.bg.BaseService
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.ktx.app
+import io.nekohasekai.sagernet.ktx.runOnIoDispatcher
 import com.yokhan.gates.shared.ui.route.YokhanButtonGrid
 import com.yokhan.gates.shared.ui.route.YokhanRouteAction
 import com.yokhan.gates.shared.ui.route.YokhanToggleRow
@@ -81,6 +84,12 @@ class AppManagerActivity : ThemedActivity() {
         )
     }
 
+    private data class LoadedAppsSnapshot(
+        val apps: List<ProxiedApp>,
+        val bundledPackages: Set<String>,
+        val initialSelectedUids: Set<Int>,
+    )
+
     private var loader: Job? = null
     private var filterJob: Job? = null
     private var apps = emptyList<ProxiedApp>()
@@ -90,26 +99,50 @@ class AppManagerActivity : ThemedActivity() {
     private val searchText = mutableStateOf("")
     private val filterTab = mutableStateOf(AppFilterTab.All)
     private val showSystemApps = mutableStateOf(true)
-    private val bypassRuApps = mutableStateOf(DataStore.enableRuBypass)
+    private val wholeTrafficMode = mutableStateOf(DataStore.wholeTrafficMode)
+    private val bypassRuApps = mutableStateOf(
+        resolveEffectiveRuBypass(
+            enableRuBypass = DataStore.enableRuBypass,
+            wholeTrafficMode = DataStore.wholeTrafficMode,
+        ),
+    )
     private val openPlan = planAppManagerOpen(DataStore.proxyApps, DataStore.bypass)
     private val proxyMode = mutableStateOf(openPlan.proxyMode)
     private val pendingReconnect = mutableStateOf(false)
     private val loading = mutableStateOf(true)
+    private val selectionsHydrated = mutableStateOf(false)
     private val allAppsEmpty = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        initProxiedUids()
         setContent {
             Content()
         }
         loadApps()
     }
 
+    override fun onResume() {
+        super.onResume()
+        val currentWholeTraffic = DataStore.wholeTrafficMode
+        val currentBypassRu = resolveEffectiveRuBypass(
+            enableRuBypass = DataStore.enableRuBypass,
+            wholeTrafficMode = currentWholeTraffic,
+        )
+        val changed = wholeTrafficMode.value != currentWholeTraffic || bypassRuApps.value != currentBypassRu
+        wholeTrafficMode.value = currentWholeTraffic
+        bypassRuApps.value = currentBypassRu
+        if (changed && selectionsHydrated.value && !loading.value) {
+            applyBundledBypassSelections()
+            apps = sortApps(apps)
+            applyFilter()
+        }
+    }
+
     @Composable
     private fun Content() {
         val currentTab = filterTab.value
+        val controlsEnabled = selectionsHydrated.value && !loading.value
         val chipItems = AppFilterTab.entries.map { tab ->
             YokhanFilterChipItem(
                 key = tab.name,
@@ -145,26 +178,29 @@ class AppManagerActivity : ThemedActivity() {
             actions = listOf(
                 YokhanRouteAction(
                     title = getString(R.string.auto_select_proxy_apps),
+                    enabled = controlsEnabled && apps.isNotEmpty(),
                     fullWidth = true,
                     onClick = ::selectProxyApp,
                 ),
                 YokhanRouteAction(
                     title = getString(R.string.invert_selections),
-                    enabled = apps.isNotEmpty(),
+                    enabled = controlsEnabled && apps.isNotEmpty(),
                     onClick = ::invertSelections,
                 ),
                 YokhanRouteAction(
                     title = getString(R.string.clear_selections),
-                    enabled = selectedUids.value.isNotEmpty(),
+                    enabled = controlsEnabled && selectedUids.value.isNotEmpty(),
                     onClick = ::clearSelections,
                 ),
                 YokhanRouteAction(
                     title = getString(R.string.action_export_clipboard),
+                    enabled = controlsEnabled,
                     onClick = ::exportClipboard,
                 ),
                 YokhanRouteAction(
                     title = getString(R.string.action_import),
                     primary = true,
+                    enabled = controlsEnabled,
                     onClick = ::importClipboard,
                 ),
             ),
@@ -181,21 +217,46 @@ class AppManagerActivity : ThemedActivity() {
         colors: YokhanPalette,
         typography: YokhanTypography,
     ) {
+        val controlsEnabled = selectionsHydrated.value && !loading.value
+        if (wholeTrafficMode.value) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+                    .yokhanOutlinedSurface(
+                        colors = colors,
+                        borderColor = colors.accent.copy(alpha = 0.55f),
+                        backgroundColor = colors.accent.copy(alpha = 0.10f),
+                    )
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag("app-manager.whole-traffic-banner"),
+            ) {
+                YokhanBody(
+                    text = "Режим «Весь трафик через VPN» сейчас активен и перекрывает исключения приложений и обход сервисов РФ. Включите обход РФ ниже или отключите режим в настройках, чтобы правила приложений применялись.",
+                    colors = colors,
+                    typography = typography,
+                    maxLines = 5,
+                )
+            }
+        }
         YokhanSegmentedActions(
             actions = listOf(
                 YokhanRouteAction(
                     title = stringResource(R.string.off),
                     primary = proxyMode.value == AppManagerProxyMode.Off,
+                    enabled = controlsEnabled,
                     onClick = { setProxyMode(AppManagerProxyMode.Off) },
                 ),
                 YokhanRouteAction(
                     title = stringResource(R.string.route_proxy),
                     primary = proxyMode.value == AppManagerProxyMode.Proxy,
+                    enabled = controlsEnabled,
                     onClick = { setProxyMode(AppManagerProxyMode.Proxy) },
                 ),
                 YokhanRouteAction(
                     title = stringResource(R.string.bypass_apps),
                     primary = proxyMode.value == AppManagerProxyMode.Bypass,
+                    enabled = controlsEnabled,
                     onClick = { setProxyMode(AppManagerProxyMode.Bypass) },
                 ),
             ),
@@ -204,18 +265,25 @@ class AppManagerActivity : ThemedActivity() {
         )
         YokhanToggleRow(
             title = stringResource(R.string.settings_ru_bypass_toggle_title),
-            summary = stringResource(R.string.settings_ru_bypass_toggle_summary),
+            summary = if (wholeTrafficMode.value) {
+                "Отключён из-за режима «Весь трафик через VPN». Включение снимет ограничение."
+            } else {
+                stringResource(R.string.settings_ru_bypass_toggle_summary)
+            },
             checked = bypassRuApps.value,
             colors = colors,
             typography = typography,
-            onCheckedChange = {
-                if (bypassRuApps.value != it) pendingReconnect.value = true
-                bypassRuApps.value = it
-                DataStore.enableRuBypass = it
-                if (it && DataStore.wholeTrafficMode) {
+            onCheckedChange = { enabled ->
+                if (!selectionsHydrated.value || loading.value) return@YokhanToggleRow
+                if (bypassRuApps.value != enabled) pendingReconnect.value = true
+                bypassRuApps.value = enabled
+                DataStore.enableRuBypass = enabled
+                if (enabled && DataStore.wholeTrafficMode) {
                     DataStore.wholeTrafficMode = false
+                    wholeTrafficMode.value = false
+                    pendingReconnect.value = true
                 }
-                applyRuBypass(it)
+                applyRuBypass(enabled)
             },
             modifier = Modifier.padding(top = 12.dp),
         )
@@ -242,9 +310,11 @@ class AppManagerActivity : ThemedActivity() {
                             title = stringResource(R.string.app_manager_apply_reconnect),
                             primary = true,
                             onClick = {
-                                SagerNet.reloadService()
                                 pendingReconnect.value = false
                                 showSnackbar(R.string.app_manager_reconnecting)
+                                runOnIoDispatcher {
+                                    SagerNet.reloadService()
+                                }
                             },
                         ),
                     ),
@@ -260,8 +330,16 @@ class AppManagerActivity : ThemedActivity() {
         loader?.cancel()
         loader = lifecycleScope.launch {
             loading.value = true
+            selectionsHydrated.value = false
+            val savedIndividual = DataStore.individual
+            val currentProxyMode = proxyMode.value
+            val ruBypassActive = bypassRuApps.value
             val result = withContext(Dispatchers.IO) {
-                PackageCache.reload()
+                val wasEmpty = PackageCache.installedPackages.isEmpty()
+                PackageCache.awaitLoadSync()
+                if (!wasEmpty || PackageCache.installedPackages.isEmpty()) {
+                    PackageCache.reload()
+                }
                 val snapshot = cachedApps
                 val packageNames = snapshot.keys.toList()
                 val installers = RuCompatibilityClassifier.resolveInstallers(packageManager, packageNames)
@@ -276,6 +354,16 @@ class AppManagerActivity : ThemedActivity() {
                     installedPackages = packageNames,
                     installerPackages = installers,
                 )
+                val installedUids = snapshot.mapNotNull { (packageName, packageInfo) ->
+                    packageInfo.applicationInfo?.uid?.let { uid -> packageName to uid }
+                }.toMap()
+                val initialSelected = resolveHydratedAppUids(
+                    savedIndividual = savedIndividual,
+                    installedUidsByPackage = installedUids,
+                    bundledPackages = bundledSet,
+                    proxyMode = currentProxyMode,
+                    bypassRuApps = ruBypassActive,
+                )
                 val loaded = snapshot.mapNotNull { (packageName, packageInfo) ->
                     coroutineContext.ensureActive()
                     packageInfo.applicationInfo?.let { info ->
@@ -289,10 +377,16 @@ class AppManagerActivity : ThemedActivity() {
                         )
                     }
                 }
-                loaded to bundledSet
+                LoadedAppsSnapshot(
+                    apps = loaded,
+                    bundledPackages = bundledSet,
+                    initialSelectedUids = initialSelected,
+                )
             }
-            cachedBundledPackages = result.second
-            apps = sortApps(result.first)
+            cachedBundledPackages = result.bundledPackages
+            selectedUids.value = result.initialSelectedUids
+            selectionsHydrated.value = true
+            apps = sortApps(result.apps)
             allAppsEmpty.value = apps.isEmpty()
             loading.value = false
             applyFilter()
@@ -379,6 +473,7 @@ class AppManagerActivity : ThemedActivity() {
     }
 
     private fun toggleApp(uid: Int) {
+        if (!selectionsHydrated.value || loading.value) return
         if (proxyMode.value == AppManagerProxyMode.Off) {
             setProxyMode(AppManagerProxyMode.Bypass)
         }
@@ -388,6 +483,7 @@ class AppManagerActivity : ThemedActivity() {
     }
 
     private fun invertSelections() {
+        if (!selectionsHydrated.value || loading.value || apps.isEmpty()) return
         selectedUids.value = apps
             .map { it.uid }
             .toSet()
@@ -399,6 +495,7 @@ class AppManagerActivity : ThemedActivity() {
     }
 
     private fun clearSelections() {
+        if (!selectionsHydrated.value || loading.value || apps.isEmpty()) return
         selectedUids.value = emptySet()
         applyBundledBypassSelections()
         apps = sortApps(apps)
@@ -407,6 +504,7 @@ class AppManagerActivity : ThemedActivity() {
     }
 
     private fun persistSelections() {
+        if (!canPersistAppSelections(selectionsHydrated.value, loading.value, apps.size)) return
         val bundledPackages = if (proxyMode.value == AppManagerProxyMode.Proxy) {
             emptySet()
         } else {
@@ -422,6 +520,7 @@ class AppManagerActivity : ThemedActivity() {
     }
 
     private fun setProxyMode(mode: AppManagerProxyMode) {
+        if (!selectionsHydrated.value || loading.value) return
         if (proxyMode.value == mode) return
         proxyMode.value = mode
         pendingReconnect.value = true
@@ -451,6 +550,7 @@ class AppManagerActivity : ThemedActivity() {
     }
 
     private fun importClipboard() {
+        if (!selectionsHydrated.value || loading.value) return
         val proxiedAppString = SagerNet.clipboard.primaryClip?.getItemAt(0)?.text?.toString()
         if (!proxiedAppString.isNullOrEmpty()) {
             val i = proxiedAppString.indexOf('\n')
@@ -464,28 +564,24 @@ class AppManagerActivity : ThemedActivity() {
                 if (DataStore.individual != importedApps) pendingReconnect.value = true
                 DataStore.individual = importedApps
                 initProxiedUids(importedApps)
+                apps = sortApps(apps)
                 showSnackbar(R.string.action_import_msg)
                 applyFilter()
                 return
-            } catch (_: IllegalArgumentException) {
+            } catch (e: IllegalArgumentException) {
+                Logs.w("Failed to import proxied apps from clipboard", e)
             }
         }
         showSnackbar(R.string.action_import_err)
     }
 
     private fun applyRuBypass(enable: Boolean) {
-        if (apps.isEmpty()) return
+        if (!selectionsHydrated.value || loading.value || apps.isEmpty()) return
         try {
-            val packageNames = apps.map { it.packageName }
-            val installers = RuCompatibilityClassifier.resolveInstallers(packageManager, packageNames)
-            val ruPackages = RuCompatibilityClassifier(this).directPackages(
-                installedPackages = packageNames,
-                includeRuBypass = true,
-                includeStealth = false,
-                serverRules = null,
-                installerPackages = installers,
-            )
-            val ruUids = packagesToUids(ruPackages)
+            val ruUids = apps.asSequence()
+                .filter { it.isRuDirect }
+                .map { it.uid }
+                .toSet()
             selectedUids.value = if (enable) {
                 selectedUids.value + ruUids
             } else {
@@ -501,10 +597,12 @@ class AppManagerActivity : ThemedActivity() {
     }
 
     private fun selectProxyApp() {
+        if (!selectionsHydrated.value || loading.value || apps.isEmpty()) return
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.confirm)
             .setMessage(R.string.auto_select_proxy_apps_message)
             .setPositiveButton(R.string.yes) { _, _ ->
+                if (!selectionsHydrated.value || loading.value || apps.isEmpty()) return@setPositiveButton
                 try {
                     val needProxyAppsList = getAutoProxyApps("")
                     val bypass = DataStore.bypass
@@ -540,7 +638,8 @@ class AppManagerActivity : ThemedActivity() {
             if (!TextUtils.isEmpty(proxyApps)) {
                 list = proxyApps.split("\n")
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Logs.w("Failed to read bundled auto-proxy app list", e)
         }
         return list
     }
@@ -602,4 +701,39 @@ class AppManagerActivity : ThemedActivity() {
                 remove(BuildConfig.APPLICATION_ID)
             }
     }
+}
+
+internal fun resolveEffectiveRuBypass(
+    enableRuBypass: Boolean,
+    wholeTrafficMode: Boolean,
+): Boolean {
+    return enableRuBypass && !wholeTrafficMode
+}
+
+internal fun resolveHydratedAppUids(
+    savedIndividual: String,
+    installedUidsByPackage: Map<String, Int>,
+    bundledPackages: Set<String>,
+    proxyMode: AppManagerProxyMode,
+    bypassRuApps: Boolean,
+): Set<Int> {
+    val baseUids = savedIndividual.lineSequence()
+        .mapNotNull { line -> installedUidsByPackage[line] }
+        .toSet()
+    val bundledUids = bundledPackages
+        .mapNotNull { packageName -> installedUidsByPackage[packageName] }
+        .toSet()
+    return if (proxyMode == AppManagerProxyMode.Proxy || !bypassRuApps) {
+        baseUids - bundledUids
+    } else {
+        baseUids + bundledUids
+    }
+}
+
+internal fun canPersistAppSelections(
+    hydrated: Boolean,
+    loading: Boolean,
+    loadedAppCount: Int,
+): Boolean {
+    return hydrated && !loading && loadedAppCount > 0
 }

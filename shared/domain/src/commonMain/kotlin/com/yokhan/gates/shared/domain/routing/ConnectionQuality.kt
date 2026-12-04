@@ -48,26 +48,33 @@ data class ConnectionQualityResult(
 fun classifyConnectionQuality(
     sample: ConnectionQualitySample,
     policy: ConnectionQualityPolicy = ConnectionQualityPolicy(),
-): ConnectionQualityResult = when {
-    sample.isBlocked -> qualityResult(ConnectionQualityClass.Down, "probe was blocked")
-    sample.isTimedOut && sample.durationMs >= policy.stallMinDurationMs &&
-        sample.bytesTransferred <= policy.stallMaxBytes ->
-        qualityResult(ConnectionQualityClass.Stalled, "transfer stalled after a small payload")
-    !sample.isSuccessful -> qualityResult(ConnectionQualityClass.Down, "probe failed")
-    effectiveThroughput(sample) in 1 until policy.degradedThroughputKbps ->
-        qualityResult(ConnectionQualityClass.Degraded, "sustained throughput is below policy")
-    sample.ttfbMs >= policy.degradedTtfbMs ->
-        qualityResult(ConnectionQualityClass.Degraded, "time to first byte is above policy")
-    effectiveThroughput(sample) > 0 || sample.ttfbMs > 0 ->
-        qualityResult(ConnectionQualityClass.Healthy, "quality sample passed policy")
-    else -> qualityResult(ConnectionQualityClass.Unknown, "sample has no quality evidence")
+): ConnectionQualityResult {
+    val throughputKbps = effectiveThroughputKbps(sample)
+    return when {
+        sample.isBlocked -> qualityResult(ConnectionQualityClass.Down, "probe was blocked")
+        sample.isTimedOut && sample.durationMs >= policy.stallMinDurationMs &&
+            sample.bytesTransferred <= policy.stallMaxBytes ->
+            qualityResult(ConnectionQualityClass.Stalled, "transfer stalled after a small payload")
+        sample.isTimedOut && !sample.isSuccessful ->
+            qualityResult(ConnectionQualityClass.Stalled, "probe timed out")
+        sample.isTimedOut ->
+            qualityResult(ConnectionQualityClass.Degraded, "probe timed out before completion")
+        !sample.isSuccessful -> qualityResult(ConnectionQualityClass.Down, "probe failed")
+        throughputKbps > 0.0 && throughputKbps < policy.degradedThroughputKbps.toDouble() ->
+            qualityResult(ConnectionQualityClass.Degraded, "sustained throughput is below policy")
+        sample.ttfbMs >= policy.degradedTtfbMs ->
+            qualityResult(ConnectionQualityClass.Degraded, "time to first byte is above policy")
+        throughputKbps > 0.0 || sample.ttfbMs > 0 ->
+            qualityResult(ConnectionQualityClass.Healthy, "quality sample passed policy")
+        else -> qualityResult(ConnectionQualityClass.Unknown, "sample has no quality evidence")
+    }
 }
 
-private fun effectiveThroughput(sample: ConnectionQualitySample): Long {
+private fun effectiveThroughputKbps(sample: ConnectionQualitySample): Double {
     if (sample.bytesTransferred > 0 && sample.durationMs > 0) {
-        return (sample.bytesTransferred * BITS_PER_BYTE) / sample.durationMs
+        return (sample.bytesTransferred.toDouble() * BITS_PER_BYTE) / sample.durationMs.toDouble()
     }
-    return sample.throughputKbps.coerceAtLeast(0)
+    return sample.throughputKbps.coerceAtLeast(0).toDouble()
 }
 
 private fun qualityResult(

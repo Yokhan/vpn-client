@@ -15,6 +15,7 @@ import io.nekohasekai.sagernet.R
 import io.nekohasekai.sagernet.SagerNet
 import io.nekohasekai.sagernet.bg.BaseService
 import io.nekohasekai.sagernet.database.DataStore
+import io.nekohasekai.sagernet.ktx.Logs
 import com.yokhan.gates.shared.ui.route.YokhanRouteAction
 import com.yokhan.gates.app.ui.compose.YokhanSelectableApp
 import com.yokhan.gates.app.ui.compose.YokhanSelectableAppsScreen
@@ -54,12 +55,12 @@ class AppListActivity : ThemedActivity() {
     private val searchText = mutableStateOf("")
     private val showSystemApps = mutableStateOf(false)
     private val loading = mutableStateOf(true)
+    private val selectionsHydrated = mutableStateOf(false)
     private val allAppsEmpty = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        initProxiedUids()
         setContent {
             Content()
         }
@@ -68,6 +69,7 @@ class AppListActivity : ThemedActivity() {
 
     @Composable
     private fun Content() {
+        val controlsEnabled = selectionsHydrated.value && !loading.value
         YokhanSelectableAppsScreen(
             title = getString(R.string.select_apps),
             spaceActive = DataStore.serviceState.isSpaceActive(),
@@ -89,21 +91,23 @@ class AppListActivity : ThemedActivity() {
             actions = listOf(
                 YokhanRouteAction(
                     title = getString(R.string.invert_selections),
-                    enabled = apps.isNotEmpty(),
+                    enabled = controlsEnabled && apps.isNotEmpty(),
                     onClick = ::invertSelections,
                 ),
                 YokhanRouteAction(
                     title = getString(R.string.clear_selections),
-                    enabled = selectedUids.value.isNotEmpty(),
+                    enabled = controlsEnabled && selectedUids.value.isNotEmpty(),
                     onClick = ::clearSelections,
                 ),
                 YokhanRouteAction(
                     title = getString(R.string.action_export_clipboard),
+                    enabled = controlsEnabled,
                     onClick = ::exportClipboard,
                 ),
                 YokhanRouteAction(
                     title = getString(R.string.action_import),
                     primary = true,
+                    enabled = controlsEnabled,
                     onClick = ::importClipboard,
                 ),
             ),
@@ -116,16 +120,29 @@ class AppListActivity : ThemedActivity() {
         loader?.cancel()
         loader = lifecycleScope.launch {
             loading.value = true
-            val loaded = withContext(Dispatchers.IO) {
-                PackageCache.reload()
-                cachedApps.mapNotNull { (packageName, packageInfo) ->
+            selectionsHydrated.value = false
+            val savedRoutePackages = DataStore.routePackages
+            val result = withContext(Dispatchers.IO) {
+                val wasEmpty = PackageCache.installedPackages.isEmpty()
+                PackageCache.awaitLoadSync()
+                if (!wasEmpty || PackageCache.installedPackages.isEmpty()) {
+                    PackageCache.reload()
+                }
+                val snapshot = cachedApps
+                val initialSelected = savedRoutePackages.lineSequence()
+                    .mapNotNull { line -> snapshot[line]?.applicationInfo?.uid }
+                    .toSet()
+                val loaded = snapshot.mapNotNull { (packageName, packageInfo) ->
                     coroutineContext.ensureActive()
                     packageInfo.applicationInfo?.let {
                         ProxiedApp(packageManager, it, packageName)
                     }
                 }
+                loaded to initialSelected
             }
-            apps = sortApps(loaded)
+            selectedUids.value = result.second
+            selectionsHydrated.value = true
+            apps = sortApps(result.first)
             allAppsEmpty.value = apps.isEmpty()
             loading.value = false
             applyFilter()
@@ -161,12 +178,14 @@ class AppListActivity : ThemedActivity() {
     }
 
     private fun toggleApp(uid: Int) {
+        if (!selectionsHydrated.value || loading.value) return
         selectedUids.value = selectedUids.value.toggle(uid)
         persistSelections()
         applyFilter()
     }
 
     private fun invertSelections() {
+        if (!selectionsHydrated.value || loading.value || apps.isEmpty()) return
         selectedUids.value = apps
             .map { it.uid }
             .toSet()
@@ -177,6 +196,7 @@ class AppListActivity : ThemedActivity() {
     }
 
     private fun clearSelections() {
+        if (!selectionsHydrated.value || loading.value || apps.isEmpty()) return
         selectedUids.value = emptySet()
         apps = sortApps(apps)
         persistSelections()
@@ -184,6 +204,7 @@ class AppListActivity : ThemedActivity() {
     }
 
     private fun persistSelections() {
+        if (!canPersistAppSelections(selectionsHydrated.value, loading.value, apps.size)) return
         DataStore.routePackages = apps
             .filter { it.uid in selectedUids.value }
             .joinToString("\n") { it.packageName }
@@ -195,6 +216,7 @@ class AppListActivity : ThemedActivity() {
     }
 
     private fun importClipboard() {
+        if (!selectionsHydrated.value || loading.value) return
         val proxiedAppString = SagerNet.clipboard.primaryClip?.getItemAt(0)?.text?.toString()
         if (!proxiedAppString.isNullOrEmpty()) {
             val i = proxiedAppString.indexOf('\n')
@@ -202,10 +224,12 @@ class AppListActivity : ThemedActivity() {
                 val imported = if (i < 0) "" else proxiedAppString.substring(i + 1)
                 DataStore.routePackages = imported
                 initProxiedUids(imported)
+                apps = sortApps(apps)
                 showSnackbar(R.string.action_import_msg)
                 applyFilter()
                 return
-            } catch (_: IllegalArgumentException) {
+            } catch (e: IllegalArgumentException) {
+                Logs.w("Failed to import route app list from clipboard", e)
             }
         }
         showSnackbar(R.string.action_import_err)

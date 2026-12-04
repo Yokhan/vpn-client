@@ -311,6 +311,63 @@ class WindowsKillSwitchTest {
         assertEquals(listOf("stop", "disarm", "start-unguarded", "stop", "arm", "start-guarded"), events)
     }
 
+    @Test fun primaryActionAndLabelsNeverContradictUnderKillSwitchStates() {
+        for (connected in listOf(false, true)) {
+            for (enabled in listOf(false, true)) {
+                for (state in WindowsProtectionState.entries) {
+                    val primaryStop = windowsPrimaryActionIsStop(connected, enabled, state)
+                    val labels = windowsProtectionDashboardLabels(state, enabled, connected)
+                    if (!connected) {
+                        if (primaryStop) {
+                            assertEquals("СТОП", labels.orbIdle, "Mismatch for enabled=$enabled state=$state")
+                            assertEquals("ОТКЛЮЧИТЬ VPN", labels.connectAction, "Mismatch for enabled=$enabled state=$state")
+                        } else {
+                            assertFalse(labels.orbIdle == "СТОП", "Mismatch for enabled=$enabled state=$state")
+                            assertFalse(labels.connectAction == "ОТКЛЮЧИТЬ VPN", "Mismatch for enabled=$enabled state=$state")
+                        }
+                    }
+                }
+            }
+        }
+        assertTrue(windowsPrimaryActionIsStop(connected = false, killSwitchEnabled = true, protectionState = WindowsProtectionState.ERROR))
+        assertTrue(windowsPrimaryActionIsStop(connected = false, killSwitchEnabled = true, protectionState = WindowsProtectionState.ARMED))
+        assertFalse(windowsPrimaryActionIsStop(connected = false, killSwitchEnabled = true, protectionState = WindowsProtectionState.BLOCKED))
+        assertTrue(windowsPrimaryActionIsStop(connected = false, killSwitchEnabled = false, protectionState = WindowsProtectionState.BLOCKED))
+    }
+
+    @Test fun atomicKillSwitchEnableRollsBackPreviousStepsAndReportsExactCommand() = runBlocking {
+        val events = mutableListOf<String>()
+        val (failedAtStep2, result2) = enableWindowsKillSwitchAtomically(
+            pickedExe = "C:\\Apps\\app.exe",
+            resolveTarget = { it },
+            readRuntimeMode = { "proxy" },
+            addProxyExe = { events += "add:$it"; RuntimeCommandResult(0, "ok") },
+            removeProxyExe = { events += "remove:$it"; RuntimeCommandResult(0, "ok") },
+            setRuntimeMode = { events += "runtime:$it"; RuntimeCommandResult(1, "failed runtime") },
+            enableKillSwitch = { events += "ks:true"; RuntimeCommandResult(0, "ok") },
+        )
+        assertEquals("set-runtime", failedAtStep2)
+        assertEquals(1, result2.exitCode)
+        assertEquals(listOf("add:C:\\Apps\\app.exe", "runtime:tun", "remove:C:\\Apps\\app.exe"), events)
+
+        events.clear()
+        val (failedAtStep3, result3) = enableWindowsKillSwitchAtomically(
+            pickedExe = "C:\\Apps\\app.exe",
+            resolveTarget = { it },
+            readRuntimeMode = { "proxy" },
+            addProxyExe = { events += "add:$it"; RuntimeCommandResult(0, "ok") },
+            removeProxyExe = { events += "remove:$it"; RuntimeCommandResult(0, "ok") },
+            setRuntimeMode = { events += "runtime:$it"; RuntimeCommandResult(0, "ok") },
+            enableKillSwitch = { events += "ks:true"; RuntimeCommandResult(1, "GATES_PROTECTION_CONFLICT") },
+        )
+        assertEquals("set-kill-switch", failedAtStep3)
+        assertEquals(1, result3.exitCode)
+        assertEquals(
+            listOf("add:C:\\Apps\\app.exe", "runtime:tun", "ks:true", "runtime:proxy", "remove:C:\\Apps\\app.exe"),
+            events,
+        )
+    }
+
     private fun offlineController() = WindowsRuntimeController(
         appDir = Files.createTempDirectory("gates-protection-preference").toFile(),
         runtimeServiceInstalled = { false },

@@ -39,10 +39,9 @@ class IncidentRecorderTest {
 
         recorder.record(event(30, DiagnosticEventKind.PROBE_SUCCESS, DiagnosticTarget.GSTATIC, path = DiagnosticPath.SYSTEM))
         recorder.record(event(30, DiagnosticEventKind.PROBE_SUCCESS, DiagnosticTarget.YOUTUBE, path = DiagnosticPath.SYSTEM))
+        assertFalse(store.checkpoint?.active?.archive?.recovered == true)
         recorder.record(event(31, DiagnosticEventKind.PROBE_SUCCESS, DiagnosticTarget.YOUTUBE,
             path = DiagnosticPath.SYSTEM).copy(timestampMillis = 30))
-        assertFalse(store.checkpoint?.active?.archive?.recovered == true)
-        recorder.record(event(32, DiagnosticEventKind.PROBE_SUCCESS, DiagnosticTarget.GSTATIC, path = DiagnosticPath.SYSTEM))
         assertEquals(IncidentStatus.RECOVERED, store.checkpoint?.active?.archive?.status)
         assertTrue(store.checkpoint?.active?.archive?.recovered == true)
     }
@@ -260,6 +259,115 @@ class IncidentRecorderTest {
         assertTrue(store.archives.isEmpty())
     }
 
+    @Test
+    fun unknownPathFailureRecoversOnSubsequentMonotonicProbeSuccess() {
+        val store = MemoryStore()
+        val recorder = recorder(store)
+        recorder.record(event(10, DiagnosticEventKind.PROBE_FAILURE, DiagnosticTarget.GSTATIC, path = DiagnosticPath.UNKNOWN))
+        recorder.record(event(10, DiagnosticEventKind.PROBE_SUCCESS, DiagnosticTarget.GSTATIC, path = DiagnosticPath.SYSTEM))
+        assertFalse(store.checkpoint?.active?.archive?.recovered == true)
+
+        recorder.record(event(11, DiagnosticEventKind.PROBE_SUCCESS, DiagnosticTarget.GSTATIC, path = DiagnosticPath.SYSTEM))
+        assertEquals(IncidentStatus.RECOVERED, store.checkpoint?.active?.archive?.status)
+        assertTrue(store.checkpoint?.active?.archive?.recovered == true)
+
+        recorder.record(event(20, DiagnosticEventKind.PROBE_FAILURE, DiagnosticTarget.YOUTUBE, path = DiagnosticPath.UNKNOWN))
+        assertFalse(store.checkpoint?.active?.archive?.recovered == true)
+        recorder.record(event(20, DiagnosticEventKind.PROBE_SUCCESS, DiagnosticTarget.YOUTUBE, path = DiagnosticPath.UNKNOWN))
+        assertFalse(store.checkpoint?.active?.archive?.recovered == true)
+        recorder.record(event(21, DiagnosticEventKind.PROBE_SUCCESS, DiagnosticTarget.YOUTUBE, path = DiagnosticPath.UNKNOWN))
+        assertEquals(IncidentStatus.RECOVERED, store.checkpoint?.active?.archive?.status)
+        assertTrue(store.checkpoint?.active?.archive?.recovered == true)
+    }
+
+    @Test
+    fun mixedKnownAndUnknownPathFailuresRequireKnownStreakAndSubsequentSuccess() {
+        val store = MemoryStore()
+        val recorder = recorder(store)
+        recorder.record(event(10, DiagnosticEventKind.PROBE_FAILURE, DiagnosticTarget.GSTATIC, path = DiagnosticPath.SYSTEM))
+        recorder.record(event(15, DiagnosticEventKind.PROBE_FAILURE, DiagnosticTarget.YOUTUBE, path = DiagnosticPath.UNKNOWN))
+        recorder.record(event(20, DiagnosticEventKind.PROBE_SUCCESS, DiagnosticTarget.GSTATIC, path = DiagnosticPath.SYSTEM))
+        assertFalse(store.checkpoint?.active?.archive?.recovered == true)
+
+        recorder.record(
+            event(21, DiagnosticEventKind.PROBE_SUCCESS, DiagnosticTarget.GSTATIC, path = DiagnosticPath.SYSTEM)
+                .copy(timestampMillis = 20),
+        )
+        assertEquals(IncidentStatus.RECOVERED, store.checkpoint?.active?.archive?.status)
+        assertTrue(store.checkpoint?.active?.archive?.recovered == true)
+    }
+
+    @Test
+    fun startupSafelyTrimsOversizedPendingArchivesWithoutCrashing() {
+        val store = MemoryStore(enforcePendingLimit = true)
+        val oversized = (1L..6L).map { sequence ->
+            val trigger = event(sequence, DiagnosticEventKind.PROBE_FAILURE, DiagnosticTarget.GSTATIC, session = SESSION_2)
+            IncidentArchive(
+                id = id(sequence),
+                sessionId = SESSION_2,
+                trigger = trigger,
+                status = IncidentStatus.SUSPECTED,
+                recovered = false,
+                truncated = false,
+                events = listOf(trigger),
+            )
+        }
+        val activeTrigger = event(10, DiagnosticEventKind.RUNTIME_FAILURE)
+        val activeArchive = IncidentArchive(
+            id = id(20),
+            sessionId = SESSION_1,
+            trigger = activeTrigger,
+            status = IncidentStatus.CONFIRMED,
+            recovered = false,
+            truncated = false,
+            events = listOf(activeTrigger),
+        )
+        store.checkpoint = IncidentCheckpoint(
+            sessionId = SESSION_1,
+            active = ActiveIncident(activeArchive, activeTrigger.monotonicMillis),
+            pendingArchives = oversized,
+        )
+
+        recorder(store)
+
+        assertEquals(listOf(id(3), id(4), id(5), id(6), id(20)), store.archives.map { it.id })
+        assertTrue(store.checkpoint?.pendingArchives?.isEmpty() == true)
+    }
+
+    @Test
+    fun validNewIdCachesArchiveIdsAndStillRejectsCollisions() {
+        val store = MemoryStore()
+        val existingTrigger = event(1, DiagnosticEventKind.RUNTIME_FAILURE)
+        store.archives += IncidentArchive(
+            id = id(100),
+            sessionId = SESSION_1,
+            trigger = existingTrigger,
+            status = IncidentStatus.ENDED,
+            recovered = false,
+            truncated = false,
+            events = listOf(existingTrigger),
+        )
+        val nextIds = ArrayDeque(listOf(id(101), id(102), id(103), id(104), id(100), id(101)))
+        val recorder = IncidentRecorder(IncidentPolicy(), store) { nextIds.removeFirst() }
+
+        for (step in 1L..4L) {
+            val base = step * 10
+            recorder.record(event(base, DiagnosticEventKind.RUNTIME_FAILURE))
+            recorder.endSession(event(base + 1, DiagnosticEventKind.SESSION_ENDED))
+        }
+
+        assertEquals(1, store.listArchivesCalls)
+        assertEquals(5, store.archives.size)
+
+        assertFailsWith<IllegalArgumentException> {
+            recorder.record(event(100, DiagnosticEventKind.RUNTIME_FAILURE))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            recorder.record(event(110, DiagnosticEventKind.RUNTIME_FAILURE))
+        }
+        assertEquals(1, store.listArchivesCalls)
+    }
+
     private fun recorder(store: MemoryStore) = IncidentRecorder(IncidentPolicy(), store, ids())
 
     private fun ids(): () -> String {
@@ -280,15 +388,21 @@ class IncidentRecorderTest {
         path: DiagnosticPath = DiagnosticPath.UNKNOWN,
     ) = DiagnosticEvent(monotonic, monotonic, session, kind, target, path = path)
 
-    private class MemoryStore : IncidentStore {
+    private class MemoryStore(
+        private val enforcePendingLimit: Boolean = false,
+    ) : IncidentStore {
         var checkpoint: IncidentCheckpoint? = null
         val archives = mutableListOf<IncidentArchive>()
         var failNextCheckpoint = false
         var failNextArchive = false
+        var listArchivesCalls = 0
 
         override fun loadCheckpoint(): IncidentCheckpoint? = checkpoint
 
         override fun saveCheckpoint(checkpoint: IncidentCheckpoint) {
+            if (enforcePendingLimit) {
+                require(checkpoint.pendingArchives.size <= IncidentCheckpoint.MAX_PENDING_ARCHIVES)
+            }
             if (failNextCheckpoint) {
                 failNextCheckpoint = false
                 throw StoreFailure()
@@ -305,7 +419,10 @@ class IncidentRecorderTest {
             if (existing == null) archives += archive else assertEquals(existing, archive)
         }
 
-        override fun listArchives(): List<IncidentArchive> = archives.toList()
+        override fun listArchives(): List<IncidentArchive> {
+            listArchivesCalls += 1
+            return archives.toList()
+        }
 
         override fun loadArchive(id: String): IncidentArchive? = archives.firstOrNull { it.id == id }
     }

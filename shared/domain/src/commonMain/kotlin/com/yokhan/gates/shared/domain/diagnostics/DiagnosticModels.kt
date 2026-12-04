@@ -94,7 +94,10 @@ data class IncidentCheckpoint(
     init {
         require(sessionId == null || isSafeId(sessionId))
         require(ring.size <= 128)
-        require(pendingArchives.size <= 4)
+    }
+
+    companion object {
+        const val MAX_PENDING_ARCHIVES: Int = 4
     }
 }
 

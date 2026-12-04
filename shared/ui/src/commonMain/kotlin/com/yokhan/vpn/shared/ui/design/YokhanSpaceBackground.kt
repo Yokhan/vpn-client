@@ -39,7 +39,7 @@ fun YokhanStarfield(
             var previousFrame: Long? = null
             while (true) {
                 val frame = withFrameNanos { it }
-                previousFrame?.let { elapsedSeconds += starfieldElapsedDeltaSeconds(frame - it, scale) }
+                previousFrame?.let { elapsedSeconds += starfieldElapsedDeltaSeconds((frame - it).coerceAtLeast(0L), scale) }
                 previousFrame = frame
             }
         }
@@ -80,7 +80,7 @@ fun YokhanStarfield(
 }
 
 internal fun starfieldElapsedDeltaSeconds(frameDeltaNanos: Long, scaleFactor: Float): Double =
-    if (scaleFactor > 0f) frameDeltaNanos / 1_000_000_000.0 / scaleFactor else 0.0
+    if (scaleFactor > 0f) frameDeltaNanos.coerceAtLeast(0L) / 1_000_000_000.0 / scaleFactor else 0.0
 
 @Immutable
 private data class StaticStar(

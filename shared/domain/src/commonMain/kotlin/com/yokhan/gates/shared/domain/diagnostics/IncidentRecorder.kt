@@ -8,8 +8,15 @@ class IncidentRecorder(
 ) {
     private var checkpoint: IncidentCheckpoint = store.loadCheckpoint() ?: IncidentCheckpoint()
     private var checkpointDirty = false
+    private var knownArchiveIds: MutableSet<String>? = null
 
     init {
+        if (checkpoint.pendingArchives.size > IncidentCheckpoint.MAX_PENDING_ARCHIVES) {
+            checkpoint = checkpoint.copy(
+                pendingArchives = capPendingArchives(checkpoint.pendingArchives),
+            )
+            checkpointDirty = true
+        }
         require(checkpoint.ring.size <= policy.ringMaxEvents)
         checkpoint.active?.let { require(it.archive.events.size <= policy.maxEventsPerSegment) }
         if (checkpoint.pendingArchives.isNotEmpty()) flushArchive()
@@ -29,10 +36,10 @@ class IncidentRecorder(
         checkpoint = checkpoint.copy(
             ring = emptyList(),
             active = null,
-            pendingArchives = checkpoint.pendingArchives + listOfNotNull(recoveredActive, recoveredRing),
+            pendingArchives = capPendingArchives(checkpoint.pendingArchives + listOfNotNull(recoveredActive, recoveredRing)),
             lastEvent = null,
         )
-        if (recoveredActive != null || recoveredRing != null || checkpoint.pendingArchives.isNotEmpty() || checkpoint.sessionId != null) {
+        if (checkpointDirty || recoveredActive != null || recoveredRing != null || checkpoint.pendingArchives.isNotEmpty() || checkpoint.sessionId != null) {
             checkpointDirty = true
             persistAndFlush()
         }
@@ -91,7 +98,9 @@ class IncidentRecorder(
         }
     }
 
-    fun listArchives(): List<IncidentArchive> = store.listArchives()
+    fun listArchives(): List<IncidentArchive> = store.listArchives().also { archives ->
+        knownArchiveIds = archives.mapTo(mutableSetOf()) { it.id }
+    }
 
     fun loadArchive(id: String): IncidentArchive? {
         require(isSafeId(id))
@@ -107,10 +116,12 @@ class IncidentRecorder(
         val segmentExpired = active != null && activeAge != null && activeAge >= policy.maxSegmentMillis
         if (incidentGap || segmentExpired) {
             val previous = checkNotNull(active)
-            pendingArchives = pendingArchives + previous.archive.copy(
-                status = if (event.kind == DiagnosticEventKind.SESSION_ENDED) IncidentStatus.ENDED
-                else previous.archive.status,
-                truncated = previous.archive.truncated || segmentExpired,
+            pendingArchives = capPendingArchives(
+                pendingArchives + previous.archive.copy(
+                    status = if (event.kind == DiagnosticEventKind.SESSION_ENDED) IncidentStatus.ENDED
+                    else previous.archive.status,
+                    truncated = previous.archive.truncated || segmentExpired,
+                ),
             )
             active = null
         }
@@ -142,17 +153,22 @@ class IncidentRecorder(
             if (elapsed >= policy.maxSegmentMillis || event.kind == DiagnosticEventKind.SESSION_ENDED) {
                 val status = if (event.kind == DiagnosticEventKind.SESSION_ENDED) IncidentStatus.ENDED
                 else active.archive.status
-                return source.copy(ring = emptyList(), active = null,
-                    pendingArchives = pendingArchives + active.archive.copy(
-                        status = status,
-                        truncated = active.archive.truncated || event.kind != DiagnosticEventKind.SESSION_ENDED,
-                    ))
+                return source.copy(
+                    ring = emptyList(),
+                    active = null,
+                    pendingArchives = capPendingArchives(
+                        pendingArchives + active.archive.copy(
+                            status = status,
+                            truncated = active.archive.truncated || event.kind != DiagnosticEventKind.SESSION_ENDED,
+                        ),
+                    ),
+                )
             }
         }
         return source.copy(
             ring = if (active == null) ring else emptyList(),
             active = active,
-            pendingArchives = pendingArchives,
+            pendingArchives = capPendingArchives(pendingArchives),
         )
     }
 
@@ -187,10 +203,8 @@ class IncidentRecorder(
                 lastSuccessTimestamp = null
             }
             DiagnosticEventKind.PROBE_SUCCESS -> {
-                if (event.path != DiagnosticPath.UNKNOWN &&
-                    lastSuccess != event.monotonicMillis && lastSuccessTimestamp != event.timestampMillis
-                ) {
-                    successes = if (lastSuccess != null && event.monotonicMillis > lastSuccess) successes + 1 else 1
+                if (lastSuccess == null || event.monotonicMillis > lastSuccess) {
+                    successes = if (lastSuccess != null) (successes + 1).coerceAtMost(2) else 1
                     lastSuccess = event.monotonicMillis
                     lastSuccessTimestamp = event.timestampMillis
                 }
@@ -235,36 +249,55 @@ class IncidentRecorder(
     private fun allAffectedPathsRecovered(active: ActiveIncident, event: DiagnosticEvent): Boolean {
         if (active.archive.truncated || active.archive.events.size + 1 > policy.maxEventsPerSegment) return false
         val history = (relevantHistory(active) + event).distinct()
-        val affectedPaths = history.mapNotNull { failurePath(it) }
-        if (affectedPaths.isEmpty() || affectedPaths.any { it == DiagnosticPath.UNKNOWN }) return false
+        val affectedPaths = history.mapNotNull { failurePath(it) }.toSet()
+        if (affectedPaths.isEmpty()) return false
 
-        for (path in affectedPaths.toSet()) {
-            var failed = false
+        val knownPaths = affectedPaths.filter { it != DiagnosticPath.UNKNOWN }
+        for (path in knownPaths) {
+            var lastFailureMonotonic: Long? = null
             var successes = 0
             var lastSuccessMonotonic: Long? = null
-            var lastSuccessWall: Long? = null
             for (item in history) {
                 if (failurePath(item) == path) {
-                    failed = true
+                    lastFailureMonotonic = item.monotonicMillis
                     successes = 0
                     lastSuccessMonotonic = null
-                    lastSuccessWall = null
                 } else if (item.kind == DiagnosticEventKind.PROBE_UNAVAILABLE && item.path == path) {
                     successes = 0
                     lastSuccessMonotonic = null
-                    lastSuccessWall = null
-                } else if (failed && item.kind == DiagnosticEventKind.PROBE_SUCCESS && item.path == path) {
+                } else if (lastFailureMonotonic != null &&
+                    item.kind == DiagnosticEventKind.PROBE_SUCCESS &&
+                    item.path == path
+                ) {
                     val monotonic = lastSuccessMonotonic
-                    val wall = lastSuccessWall
-                    if ((monotonic == null || item.monotonicMillis > monotonic) && wall != item.timestampMillis) {
+                    if (item.monotonicMillis > lastFailureMonotonic &&
+                        (monotonic == null || item.monotonicMillis > monotonic)
+                    ) {
                         successes += 1
                         lastSuccessMonotonic = item.monotonicMillis
-                        lastSuccessWall = item.timestampMillis
                     }
                 }
             }
-            if (!failed || successes < 2) return false
+            if (lastFailureMonotonic == null || successes < 2) return false
         }
+
+        if (DiagnosticPath.UNKNOWN in affectedPaths) {
+            var lastUnknownFailureMonotonic: Long? = null
+            var hasSubsequentSuccess = false
+            for (item in history) {
+                if (failurePath(item) == DiagnosticPath.UNKNOWN) {
+                    lastUnknownFailureMonotonic = item.monotonicMillis
+                    hasSubsequentSuccess = false
+                } else if (lastUnknownFailureMonotonic != null &&
+                    item.kind == DiagnosticEventKind.PROBE_SUCCESS &&
+                    item.monotonicMillis > lastUnknownFailureMonotonic
+                ) {
+                    hasSubsequentSuccess = true
+                }
+            }
+            if (lastUnknownFailureMonotonic == null || !hasSubsequentSuccess) return false
+        }
+
         return true
     }
 
@@ -280,7 +313,7 @@ class IncidentRecorder(
         return source.copy(
             ring = emptyList(),
             active = null,
-            pendingArchives = source.pendingArchives + listOfNotNull(archive),
+            pendingArchives = capPendingArchives(source.pendingArchives + listOfNotNull(archive)),
         )
     }
 
@@ -311,14 +344,25 @@ class IncidentRecorder(
         checkpoint = checkpoint.copy(
             active = null,
             ring = emptyList(),
-            pendingArchives = checkpoint.pendingArchives + active.archive.copy(
-                status = status,
-                recovered = recovered,
-                truncated = truncated || active.archive.truncated,
+            pendingArchives = capPendingArchives(
+                checkpoint.pendingArchives + active.archive.copy(
+                    status = status,
+                    recovered = recovered,
+                    truncated = truncated || active.archive.truncated,
+                ),
             ),
         )
         checkpointDirty = true
         persistAndFlush()
+    }
+
+    private fun capPendingArchives(archives: List<IncidentArchive>): List<IncidentArchive> =
+        if (archives.size <= IncidentCheckpoint.MAX_PENDING_ARCHIVES) archives
+        else archives.takeLast(IncidentCheckpoint.MAX_PENDING_ARCHIVES)
+
+    private fun archiveIds(): MutableSet<String> {
+        knownArchiveIds?.let { return it }
+        return store.listArchives().mapTo(mutableSetOf()) { it.id }.also { knownArchiveIds = it }
     }
 
     private fun validNewId(): String = newId().also { id ->
@@ -326,7 +370,7 @@ class IncidentRecorder(
         require(id != checkpoint.active?.archive?.id && checkpoint.pendingArchives.none { it.id == id }) {
             "newId must return a fresh identifier"
         }
-        require(store.listArchives().none { it.id == id }) { "newId must return a fresh identifier" }
+        require(id !in archiveIds()) { "newId must return a fresh identifier" }
     }
 
     private fun retryWrites() {
@@ -344,6 +388,7 @@ class IncidentRecorder(
         while (checkpoint.pendingArchives.isNotEmpty()) {
             val archive = checkpoint.pendingArchives.first()
             store.saveArchive(archive)
+            knownArchiveIds?.add(archive.id)
             checkpoint = checkpoint.copy(pendingArchives = checkpoint.pendingArchives.drop(1))
             checkpointDirty = true
             store.saveCheckpoint(checkpoint)

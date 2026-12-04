@@ -6,6 +6,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -36,6 +38,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Offset
@@ -51,6 +54,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpSize
@@ -460,6 +464,7 @@ private fun WindowsApp(
     var availableRoutes by remember { mutableStateOf(emptyList<WindowsProfileRoute>()) }
     var busy by remember { mutableStateOf(true) }
     var lastMessage by remember { mutableStateOf("") }
+    var lastMessageIsError by remember { mutableStateOf(false) }
     var roomNetMessage by remember { mutableStateOf("") }
     var routeStack by remember { mutableStateOf(WindowsRouteStack()) }
     var historyLoading by remember { mutableStateOf(false) }
@@ -547,7 +552,16 @@ private fun WindowsApp(
     val authorizationPhase by if (qa == null || qa.realAccess) controller.authorizationPhase.collectAsState()
         else remember { mutableStateOf(WindowsAuthorizationPhase.Idle) }
 
-    val state = remember(connectionStatus, activeRoute, resolvedActiveRoute, liveTelemetry, latestLatencyMs, connectionTestRunning, busy) {
+    val state = remember(
+        connectionStatus,
+        activeRoute,
+        resolvedActiveRoute,
+        liveTelemetry,
+        latestLatencyMs,
+        connectionTestRunning,
+        busy,
+        lastMessage,
+    ) {
         dashboardState(
             status = connectionStatus,
             activeRoute = activeRoute,
@@ -556,7 +570,24 @@ private fun WindowsApp(
             telemetry = liveTelemetry,
             latencyMs = latestLatencyMs,
             connectionTestRunning = connectionTestRunning,
+            errorMessage = if (connectionStatus == ConnectionStatus.Error) {
+                lastMessage.takeIf { it.isNotBlank() }
+            } else {
+                null
+            },
         )
+    }
+
+    LaunchedEffect(lastMessage, lastMessageIsError, busy, qa) {
+        if (qa != null || busy) return@LaunchedEffect
+        if (windowsStatusBarVisible(lastMessage) && !lastMessageIsError && !isWindowsUiErrorMessage(lastMessage)) {
+            val snapshot = lastMessage
+            delay(5_000)
+            if (lastMessage == snapshot) {
+                lastMessage = ""
+                lastMessageIsError = false
+            }
+        }
     }
     val windowSpaceActive = sessionState.ready &&
         (state.shouldAnimateSpace || connectionStatus == ConnectionStatus.Disconnecting)
@@ -652,10 +683,12 @@ private fun WindowsApp(
                     connectionStatus = when (id) {
                         "fixture.connected" -> ConnectionStatus.Connected
                         "fixture.connecting" -> ConnectionStatus.Connecting
+                        "fixture.error" -> ConnectionStatus.Error
                         "fixture.effects-off", "fixture.effects-on" -> connectionStatus
                         else -> ConnectionStatus.Disconnected
                     }
                     lastMessage = if (id == "fixture.error") WINDOWS_UI_FAILURE_MESSAGE else ""
+                    lastMessageIsError = id == "fixture.error"
                     when (id) {
                         "fixture.empty" -> {
                             qaDataSet = "empty"
@@ -1117,7 +1150,15 @@ private fun WindowsApp(
                 } else if (command == "update" && result.exitCode == 0) {
                     updateAvailable = false
                 }
+                if (result.accessFailure != null) {
+                    accessFailure = result.accessFailure
+                    accessPending = result.accessPending
+                } else if (result.exitCode == 0 && command == "connect") {
+                    accessFailure = null
+                    accessPending = false
+                }
                 lastMessage = windowsUiResultMessage(command, result)
+                lastMessageIsError = result.exitCode != 0
                 if (result.exitCode == 0) onSuccess?.invoke()
             }
         }
@@ -1129,7 +1170,7 @@ private fun WindowsApp(
             if (qa != null || busy) continue
             when {
                 action == "toggle" -> {
-                    if (connectionStatus == ConnectionStatus.Connected || (!killSwitchEnabled && protectionState.retainsProtection)) {
+                    if (windowsPrimaryActionIsStop(connectionStatus == ConnectionStatus.Connected, killSwitchEnabled, protectionState)) {
                         launchRuntime("Отключение", "stop", nextStatus = ConnectionStatus.Disconnected)
                     } else {
                         launchRuntime("Подключение", "connect", nextStatus = ConnectionStatus.Connected)
@@ -1162,6 +1203,7 @@ private fun WindowsApp(
                 val result = withContext(Dispatchers.IO) { controller.run(command, resolved) }
                 appRoutingState = withContext(Dispatchers.IO) { controller.appRoutingState() }
                 lastMessage = windowsUiResultMessage(command, result)
+                lastMessageIsError = result.exitCode != 0
             }
         }
     }
@@ -1179,13 +1221,17 @@ private fun WindowsApp(
             if (busy) return@launch
             runWindowsUiAction(
                 setBusy = { busy = it },
-                onFailure = { lastMessage = it },
+                onFailure = {
+                    lastMessage = it
+                    lastMessageIsError = true
+                },
             ) {
                 val resolved = withContext(Dispatchers.IO) { paths.map { controller.resolveAppTarget(it) } }
                 val result = withContext(Dispatchers.IO) { controller.addAppsRouting(resolved, proxy) }
                 appRoutingState = withContext(Dispatchers.IO) { controller.appRoutingState() }
                 pendingDroppedPaths = emptyList()
                 lastMessage = windowsUiResultMessage(if (proxy) "add-app-proxy" else "add-app-direct", result)
+                lastMessageIsError = result.exitCode != 0
             }
         }
     }
@@ -1200,11 +1246,15 @@ private fun WindowsApp(
             if (busy) return@launch
             runWindowsUiAction(
                 setBusy = { busy = it },
-                onFailure = { lastMessage = it },
+                onFailure = {
+                    lastMessage = it
+                    lastMessageIsError = true
+                },
             ) {
                 val result = withContext(Dispatchers.IO) { controller.moveAppRouting(target, toProxy) }
                 appRoutingState = withContext(Dispatchers.IO) { controller.appRoutingState() }
                 lastMessage = windowsUiResultMessage(if (toProxy) "add-app-proxy" else "add-app-direct", result)
+                lastMessageIsError = result.exitCode != 0
             }
         }
     }
@@ -1247,7 +1297,8 @@ private fun WindowsApp(
                 }
                 val cfg = withContext(Dispatchers.IO) { controller.readConfig() }
                 applyConfigSnapshot(cfg)
-                lastMessage = result.output
+                lastMessage = windowsUiResultMessage("save-network-settings", result)
+                lastMessageIsError = result.exitCode != 0
             }
         }
     }
@@ -1524,6 +1575,7 @@ private fun WindowsApp(
 
     fun navigateToRoute(target: WindowsRoute) {
         lastMessage = ""
+        lastMessageIsError = false
         when (target) {
             WindowsRoute.Routing -> launchLoadAppRouting(asTopTab = true)
             WindowsRoute.Logs -> {
@@ -1733,7 +1785,8 @@ private fun WindowsApp(
                     val showDesktopSidebar = sessionState.ready && wideDesktop
                     val showMobileBottomNav = sessionState.ready && !wideDesktop &&
                         effectiveRoute !in setOf(WindowsRoute.Access, WindowsRoute.BugReport)
-                    val desktopBottomInset = if (showDesktopSidebar) 0 else 64
+                    val statusBarExtraInset = if (windowsStatusBarVisible(lastMessage) || roomNetMessage.isNotBlank()) 68 else 0
+                    val desktopBottomInset = (if (showDesktopSidebar) 0 else 64) + statusBarExtraInset
                     val navItems = remember {
                         listOf(
                             GatesNavigationItem(WindowsRoute.Dashboard.qaName, "Обзор", "01"),
@@ -1746,7 +1799,7 @@ private fun WindowsApp(
                         if (qa != null) {
                             lastMessage = "Операция недоступна в тестовом режиме."
                         } else if (!busy) {
-                            if (connectionStatus == ConnectionStatus.Connected || (!killSwitchEnabled && protectionState.retainsProtection)) {
+                            if (windowsPrimaryActionIsStop(connectionStatus == ConnectionStatus.Connected, killSwitchEnabled, protectionState)) {
                                 launchRuntime("Отключение", "stop", nextStatus = ConnectionStatus.Disconnected)
                             } else {
                                 launchRuntime("Подключение", "connect", nextStatus = ConnectionStatus.Connected)
@@ -1810,6 +1863,7 @@ private fun WindowsApp(
                                 spaceActive = windowSpaceActive,
                                 busy = busy,
                                 statusMessage = lastMessage,
+                                bottomInsetPaddingDp = desktopBottomInset,
                                 onMessageChange = { bugMessage = it },
                                 onDismiss = { routeStack = routeStack.popBack() },
                                 onSend = {
@@ -1946,6 +2000,7 @@ private fun WindowsApp(
                                 busy = busy,
                                 spaceActive = windowSpaceActive,
                                 statusMessage = lastMessage,
+                                bottomInsetPaddingDp = desktopBottomInset,
                                 onMenuClick = {},
                                 onBack = { routeStack = routeStack.popBack() },
                                 onSourceFilterChange = { next ->
@@ -2005,12 +2060,21 @@ private fun WindowsApp(
                                 onAddDirect = { target -> launchAppRouting("Исключение", "add-app-direct", target) },
                                 onMoveRule = { target, toProxy -> launchMoveAppRouting(target, toProxy) },
                                 onOpenLogs = { navigateToRoute(WindowsRoute.Logs) },
-                                onOpenHistory = { routeStack = routeStack.push(WindowsRoute.History) },
+                                onOpenHistory = {
+                                    lastMessage = ""
+                                    lastMessageIsError = false
+                                    routeStack = routeStack.push(WindowsRoute.History)
+                                },
+                                bottomInsetPaddingDp = desktopBottomInset,
                             )
                         }
 
                         WindowsRoute.History -> {
-                            LaunchedEffect(Unit) { refreshIncidentHistory() }
+                            LaunchedEffect(Unit) {
+                                lastMessage = ""
+                                lastMessageIsError = false
+                                refreshIncidentHistory()
+                            }
                             GatesIncidentHistoryScreen(
                                 items = historyItems,
                                 loading = historyLoading,
@@ -2070,30 +2134,48 @@ private fun WindowsApp(
                                                 chooseExeFile(ownerWindow).also { selected ->
                                                     if (selected == null) {
                                                         lastMessage = "Выберите хотя бы один .exe файл для защиты."
+                                                        lastMessageIsError = true
                                                     }
                                                 } ?: return@launch
                                             } else null
+                                            runtimeCommandGeneration.commandStarted()
                                             runWindowsUiAction(
                                                 setBusy = { busy = it },
-                                                onFailure = { lastMessage = it },
+                                                onFailure = {
+                                                    lastMessage = it
+                                                    lastMessageIsError = true
+                                                },
                                             ) {
-                                                val result = withContext(Dispatchers.IO) {
-                                                    if (pickedExe != null) {
-                                                        val added = controller.addAppRouting(pickedExe, proxy = true)
-                                                        if (added.exitCode != 0) return@withContext added
-                                                    }
-                                                    if (controller.readConfig().runtimeMode != "tun") {
-                                                        val tunSet = controller.run("set-runtime", "tun")
-                                                        if (tunSet.exitCode != 0) return@withContext tunSet
-                                                    }
-                                                    controller.run("set-kill-switch", "true")
+                                                val (failingCommand, result) = withContext(Dispatchers.IO) {
+                                                    enableWindowsKillSwitchAtomically(
+                                                        pickedExe = pickedExe,
+                                                        resolveTarget = controller::resolveAppTarget,
+                                                        readRuntimeMode = { controller.readConfig().runtimeMode },
+                                                        addProxyExe = { path -> controller.addAppRouting(path, proxy = true) },
+                                                        removeProxyExe = { path -> controller.removeAppRouting(path, proxy = true) },
+                                                        setRuntimeMode = { mode -> controller.run("set-runtime", mode) },
+                                                        enableKillSwitch = { controller.run("set-kill-switch", "true") },
+                                                    )
                                                 }
                                                 val refreshedCfg = withContext(Dispatchers.IO) { controller.readConfig() }
                                                 applyConfigSnapshot(refreshedCfg)
                                                 appRoutingState = withContext(Dispatchers.IO) { controller.appRoutingState() }
                                                 val live = withContext(Dispatchers.IO) { runCatching { controller.queryLiveRuntimeStatus() }.getOrNull() }
-                                                if (live != null) protectionState = live.protectionState
-                                                lastMessage = windowsUiResultMessage("set-kill-switch", result)
+                                                if (live != null) {
+                                                    protectionState = live.protectionState
+                                                    resolvedActiveRoute = live.resolvedRoute
+                                                    tunnelStartedAtMillis = live.startedAtEpochMillis
+                                                    connectionStatus = when {
+                                                        live.protectionState in setOf(WindowsProtectionState.BLOCKED, WindowsProtectionState.ERROR) ->
+                                                            ConnectionStatus.Disconnected
+                                                        refreshedCfg.killSwitchEnabled && live.protectionState == WindowsProtectionState.UNAVAILABLE ->
+                                                            ConnectionStatus.Disconnected
+                                                        live.connected -> ConnectionStatus.Connected
+                                                        else -> ConnectionStatus.Disconnected
+                                                    }
+                                                }
+                                                lastMessage = windowsUiResultMessage(failingCommand, result)
+                                                lastMessageIsError = result.exitCode != 0
                                             }
                                         }
                                     }
@@ -2109,13 +2191,15 @@ private fun WindowsApp(
                                     scope.launch {
                                         runCatching {
                                             withContext(Dispatchers.IO) {
-                                                controller.writeConfig(controller.readConfig().copy(autoUploadRecoveryReports = enabled))
+                                                controller.setAutoUploadRecoveryReports(enabled)
                                             }
-                                        }.onSuccess {
-                                            autoUploadRecoveryReports = enabled
+                                        }.onSuccess { updated ->
+                                            autoUploadRecoveryReports = updated.autoUploadRecoveryReports
                                             lastMessage = ""
+                                            lastMessageIsError = false
                                         }.onFailure {
                                             lastMessage = "Не удалось сохранить настройку отчётов."
+                                            lastMessageIsError = true
                                         }
                                     }
                                 } else null,
@@ -2169,9 +2253,12 @@ private fun WindowsApp(
                                 },
                                 onBugReport = {
                                     lastMessage = ""
+                                    lastMessageIsError = false
                                     routeStack = routeStack.push(WindowsRoute.BugReport)
                                 },
                                 onHistory = {
+                                    lastMessage = ""
+                                    lastMessageIsError = false
                                     routeStack = routeStack.push(WindowsRoute.History)
                                 },
                             )
@@ -2198,9 +2285,12 @@ private fun WindowsApp(
                                 canCancel = sessionState.ready,
                                 onBugReport = {
                                     lastMessage = ""
+                                    lastMessageIsError = false
                                     routeStack = routeStack.push(WindowsRoute.BugReport)
                                 },
                                 onHistory = {
+                                    lastMessage = ""
+                                    lastMessageIsError = false
                                     routeStack = routeStack.push(WindowsRoute.History)
                                 },
                                 colors = windowPalette,
@@ -2259,7 +2349,9 @@ private fun WindowsApp(
                                         killSwitchEnabled,
                                         connectionStatus == ConnectionStatus.Connected,
                                     ),
-                                    tuning = DashboardUiTuning(contentBottomPadding = if (showDesktopSidebar) 24 else 96),
+                                    tuning = DashboardUiTuning(
+                                        contentBottomPadding = (if (showDesktopSidebar) 24 else 96) + statusBarExtraInset,
+                                    ),
                                     actions = DashboardUiActions(
                                         onMenuClick = {},
                                         onToggleConnection = toggleTunnelAction,
@@ -2370,6 +2462,10 @@ private fun WindowsApp(
                                 WindowsStatusBar(
                                     message = lastMessage,
                                     palette = windowPalette,
+                                    onDismiss = {
+                                        lastMessage = ""
+                                        lastMessageIsError = false
+                                    },
                                 )
                             }
 
@@ -2439,12 +2535,16 @@ private fun RoomNetPanel(
     }
 }
 
+internal fun windowsStatusBarVisible(message: String): Boolean =
+    message.isNotBlank() && message !in listOf("Подключено.", "Отключено.")
+
 @Composable
 private fun WindowsStatusBar(
     message: String,
     palette: YokhanPalette,
+    onDismiss: () -> Unit,
 ) {
-    if (message.isBlank() || message in listOf("Подключено.", "Отключено.")) return
+    if (!windowsStatusBarVisible(message)) return
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -2464,6 +2564,20 @@ private fun WindowsStatusBar(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(role = Role.Button, onClick = onDismiss)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .testTag("statusbar.dismiss"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "✕",
+                    color = palette.secondary,
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
         }
     }
 }
@@ -2534,6 +2648,7 @@ internal fun dashboardState(
     telemetry: WindowsLiveTelemetrySnapshot = WindowsLiveTelemetrySnapshot(),
     latencyMs: Long? = null,
     connectionTestRunning: Boolean = false,
+    errorMessage: String? = null,
 ): DashboardState {
     val connected = status == ConnectionStatus.Connected
     val running = status == ConnectionStatus.Connecting || connected || status == ConnectionStatus.Disconnecting
@@ -2544,6 +2659,11 @@ internal fun dashboardState(
     }
     val effectiveProtoRoute = if (activeRoute == "auto" && resolvedRoute != "auto") resolvedRoute else activeRoute
     val effectiveLatency = if (connected) latencyMs?.coerceAtLeast(0L) else null
+    val effectiveErrorMessage = if (status == ConnectionStatus.Error) {
+        errorMessage?.takeIf { it.isNotBlank() }
+    } else {
+        null
+    }
     return DashboardState(
         connectionStatus = status,
         activeProfileName = effectiveLabel,
@@ -2558,9 +2678,9 @@ internal fun dashboardState(
         latencyLabel = effectiveLatency?.let { "$it мс" } ?: "--",
         timerLabel = if (connected) telemetry.timerLabel else "00:00:00",
         shouldAnimateSpace = running,
-        canRunConnectionTest = connected,
+        canRunConnectionTest = connected && !busy,
         isConnectionTestRunning = connectionTestRunning && connected,
-        errorMessage = null,
+        errorMessage = effectiveErrorMessage,
     )
 }
 

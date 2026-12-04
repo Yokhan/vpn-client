@@ -69,6 +69,12 @@ data class YokhanShellBanner(
     val isError: Boolean = false,
 )
 
+internal fun isShellSpaceActive(serviceState: BaseService.State): Boolean {
+    return serviceState == BaseService.State.Connecting ||
+        serviceState == BaseService.State.Connected ||
+        serviceState == BaseService.State.Stopping
+}
+
 @Composable
 fun YokhanMainShell(
     selectedRoute: YokhanShellRoute,
@@ -82,8 +88,7 @@ fun YokhanMainShell(
     onDismissBanner: () -> Unit = {},
     content: @Composable () -> Unit,
 ) {
-    val spaceActive = serviceState == BaseService.State.Connecting ||
-        serviceState == BaseService.State.Connected
+    val spaceActive = isShellSpaceActive(serviceState)
     val colors = yokhanPalette(spaceActive = spaceActive)
     val typography = yokhanTypography()
     val bottomNavItems = rememberShellBottomNavItems()

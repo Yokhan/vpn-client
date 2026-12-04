@@ -546,6 +546,9 @@ fun YokhanRouteStatusDot(
     )
 }
 
+internal fun sanitizeRouteProgressFraction(progressFraction: Float): Float =
+    if (progressFraction.isFinite()) progressFraction.coerceIn(0f, 1f) else 0f
+
 @Composable
 fun YokhanRouteProgressBar(
     progressFraction: Float,
@@ -553,7 +556,7 @@ fun YokhanRouteProgressBar(
     modifier: Modifier = Modifier,
     showTrack: Boolean = true,
 ) {
-    val fraction = progressFraction.coerceIn(0f, 1f)
+    val safeFraction = sanitizeRouteProgressFraction(progressFraction)
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -562,7 +565,7 @@ fun YokhanRouteProgressBar(
     ) {
         Box(
             modifier = Modifier
-                .fillMaxWidth(fraction)
+                .fillMaxWidth(safeFraction)
                 .height(YokhanSpacing.ProgressBar)
                 .background(colors.accent),
         )

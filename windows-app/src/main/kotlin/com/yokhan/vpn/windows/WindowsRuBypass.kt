@@ -135,7 +135,7 @@ internal fun windowsQuicRejectRule(): JsonObject =
     }
 
 internal fun windowsRuBypassRouteRules(config: WindowsAppConfig): List<JsonObject> {
-    if (config.wholeTrafficMode || !config.enableRuBypass) return emptyList()
+    if (config.wholeTrafficMode || !config.enableRuBypass || config.killSwitchEnabled) return emptyList()
     val rules = mutableListOf<JsonObject>()
     val blockedProcessNames = config.appProxyProcessNames.map { it.lowercase() }.toSet()
     val blockedPathNames = config.appProxyProcessPaths
@@ -146,7 +146,7 @@ internal fun windowsRuBypassRouteRules(config: WindowsAppConfig): List<JsonObjec
         val lower = name.lowercase()
         lower !in blockedProcessNames && lower !in blockedPathNames
     }
-    if (allowedRuProcesses.isNotEmpty() && !config.killSwitchEnabled) {
+    if (allowedRuProcesses.isNotEmpty()) {
         rules += JsonObject().apply {
             add("process_name", JsonArray().apply { allowedRuProcesses.forEach(::add) })
             addProperty("outbound", "direct")
@@ -156,7 +156,7 @@ internal fun windowsRuBypassRouteRules(config: WindowsAppConfig): List<JsonObjec
     val yandexBrowserProxied = config.appProxyProcessPaths.any {
         it.replace('/', '\\').lowercase().endsWith(YANDEX_BROWSER_CANONICAL_SUFFIX)
     } || "browser.exe" in blockedProcessNames
-    if (!yandexBrowserProxied && !config.killSwitchEnabled) {
+    if (!yandexBrowserProxied) {
         rules += JsonObject().apply {
             add("process_path_regex", JsonArray().apply { add(YANDEX_BROWSER_PATH_REGEX) })
             addProperty("outbound", "direct")
@@ -190,7 +190,7 @@ internal fun applyWindowsRuDnsRules(dns: JsonObject, config: WindowsAppConfig) {
             rule.has("domain_suffix") &&
             !rule.has("outbound") &&
             !rule.has("clash_mode")
-        if (config.wholeTrafficMode && targetServer == "direct-dns" && !rule.has("outbound")) {
+        if ((config.wholeTrafficMode || config.killSwitchEnabled) && targetServer == "direct-dns" && !rule.has("outbound")) {
             return@forEach
         }
         if (isAutoRuDnsRule) {
@@ -199,7 +199,7 @@ internal fun applyWindowsRuDnsRules(dns: JsonObject, config: WindowsAppConfig) {
         filteredRules.add(rule)
     }
 
-    if (!config.wholeTrafficMode && config.enableRuBypass) {
+    if (!config.wholeTrafficMode && config.enableRuBypass && !config.killSwitchEnabled) {
         val ruDnsRule = JsonObject().apply {
             add("domain_suffix", JsonArray().apply { WINDOWS_RU_DIRECT_DOMAIN_SUFFIXES.forEach(::add) })
             addProperty("server", "direct-dns")

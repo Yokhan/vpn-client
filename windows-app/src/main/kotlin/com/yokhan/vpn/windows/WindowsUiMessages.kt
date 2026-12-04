@@ -4,7 +4,9 @@ internal fun windowsUiResultMessage(command: String, result: RuntimeCommandResul
     if (result.exitCode != 0) {
         when {
             "GATES_PROTECTION_REQUIRES_EXE_PATHS" in result.output ->
-                return "Добавьте полный путь к EXE в список «Через VPN». Защита по одному имени процесса недоступна."
+                return "Добавьте полный путь к .exe в список «Через GATES». Защита при обрыве по одному имени процесса недоступна."
+            "GATES_PROTECTION_CONFLICT" in result.output ->
+                return "Конфликт правил защиты при обрыве: укажите полный путь к .exe только в списке «Через GATES» (без правил по имени процесса и без дублирования в «Напрямую»)."
             "GATES_PROTECTION_MISSING_EXE" in result.output || "MISSING_EXE" in result.output ->
                 return "Один из выбранных .exe файлов для защиты не найден на диске. Удалите лишнюю запись или выберите файл заново."
             "GATES_PROTECTION_STOP_FIRST" in result.output ->
@@ -16,7 +18,8 @@ internal fun windowsUiResultMessage(command: String, result: RuntimeCommandResul
             "GATES_PROTECTION" in result.output ->
                 return "Защита при обрыве не подтверждена. Трафик может оставаться заблокированным."
         }
-        when (windowsUiFailureCode(command, result)) {
+        val failureCode = windowsUiFailureCode(command, result)
+        when (failureCode) {
             "GATES_UAC_CANCELLED" -> return "Подготовка туннеля отменена. Разрешите установку службы GATES. Код: GATES_UAC_CANCELLED."
             "GATES_INSTALL_LOCATION" -> return "Запустите установленную GATES из меню «Пуск». Для туннеля нужна установка в Program Files. Код: GATES_INSTALL_LOCATION."
             "GATES_SERVICE_SETUP" -> return when (windowsRuntimeSetupStage(result)) {
@@ -30,34 +33,53 @@ internal fun windowsUiResultMessage(command: String, result: RuntimeCommandResul
             "GATES_STATE_MISMATCH" -> return "Настройки работающего туннеля отличаются от сохранённых. Сначала отключите GATES. Код: GATES_STATE_MISMATCH."
             "GATES_ROUTE_UNAVAILABLE" -> return "Этого маршрута нет в полученной конфигурации. Обновите доступ и выберите доступный маршрут."
             "GATES_INVALID_APP" -> return "Выберите файл .exe или укажите имя процесса, например browser.exe."
-            "GATES_CONNECT_FAILED" -> return "Не удалось подключиться. Код: GATES_CONNECT_FAILED."
         }
         result.accessFailure?.let { failure ->
             windowsUiAccessFailureMessage(command, failure)?.let { return it }
         }
+        if (failureCode == "GATES_CONNECT_FAILED") {
+            return "Не удалось подключиться. Код: GATES_CONNECT_FAILED."
+        }
     }
     if (result.exitCode != 0) return when (command) {
         "login", "import-app" -> if (result.exitCode == 401) "Сессия истекла. Войдите снова." else "Не удалось получить доступ."
+        "logout" -> "Не удалось выйти из аккаунта."
         "access-request" -> "Не удалось отправить заявку на доступ."
+        "bootstrap-claim" -> localizedFirstLineOrFallback(result.output, "Не удалось активировать разовый доступ.")
         "import-sub" -> "Не удалось добавить подписку."
         "report-bug" -> "Не удалось отправить отчёт."
         "check-update" -> "Не удалось проверить обновления."
+        "update" -> "Не удалось загрузить обновление."
+        "prepare-runtime" -> "Не удалось подготовить службу GATES."
         "connect" -> "Не удалось подключиться."
         "stop" -> "Не удалось отключиться."
+        "reconnect", "sync-runtime" -> "Не удалось синхронизировать туннель и конфигурацию службы."
+        "test" -> "Проверка соединения завершилась с ошибками. Подробности в разделе диагностики."
+        "probe-routes" -> "Не удалось выполнить диагностику маршрутов."
+        "support-bundle" -> "Не удалось создать диагностический архив."
+        "disable-system-proxy" -> "Не удалось сбросить системный прокси Windows."
+        "enable-system-proxy" -> "Не удалось включить системный прокси Windows."
         "set-route" -> "Не удалось переключить маршрут."
         "set-runtime" -> "Не удалось переключить режим работы ядра."
+        "set-kill-switch" -> "Не удалось изменить защиту при обрыве."
         "set-tun-routing" -> "Не удалось изменить режим разделения приложений."
+        "set-ru-bypass" -> "Не удалось изменить настройки автообхода РФ."
+        "set-whole-traffic" -> "Не удалось изменить режим «Весь трафик»."
+        "set-bypass-lan" -> "Не удалось изменить параметры локальной сети (LAN)."
+        "set-block-quic" -> "Не удалось изменить параметры блокировки QUIC."
+        "set-route-order" -> "Не удалось обновить приоритет маршрутов."
+        "save-network-settings" -> localizedFirstLineOrFallback(result.output, "Не удалось применить сетевые настройки.")
         "add-app-proxy", "add-app-direct" -> "Не удалось добавить правило для приложения."
         "remove-app-proxy", "remove-app-direct" -> "Не удалось удалить правило для приложения."
         "enable-autostart" -> "Не удалось включить автозапуск."
         "disable-autostart" -> "Не удалось отключить автозапуск."
-        "update" -> "Не удалось загрузить обновление."
-        else -> "Не удалось сохранить изменения."
+        else -> "Не удалось выполнить операцию."
     }
     return when (command) {
         "login", "import-app" -> "Доступ обновлён."
         "logout" -> "Вы вышли из аккаунта."
         "access-request" -> "Заявка на доступ отправлена. Ожидайте одобрения."
+        "bootstrap-claim" -> localizedFirstLineOrFallback(result.output, "Разовый доступ активирован.")
         "import-sub" -> "Подписка добавлена."
         "report-bug" -> "Отчёт отправлен."
         "check-update" -> when {
@@ -74,6 +96,7 @@ internal fun windowsUiResultMessage(command: String, result: RuntimeCommandResul
         "test" -> "Проверка соединения завершена."
         "support-bundle" -> "Диагностический архив сохранён."
         "disable-system-proxy" -> "Системный прокси восстановлен."
+        "enable-system-proxy" -> "Системный прокси включён."
         "enable-autostart" -> "Автозапуск включён."
         "disable-autostart" -> "Автозапуск выключен."
         "set-route" -> "Активный маршрут обновлён."
@@ -89,19 +112,53 @@ internal fun windowsUiResultMessage(command: String, result: RuntimeCommandResul
         "set-bypass-lan" -> localizedFirstLineOrFallback(result.output, "Параметры локальной сети (LAN) сохранены.")
         "set-block-quic" -> localizedFirstLineOrFallback(result.output, "Параметры блокировки QUIC сохранены.")
         "set-route-order" -> localizedFirstLineOrFallback(result.output, "Приоритет маршрутов обновлён.")
+        "save-network-settings" -> "Сетевые настройки применены."
         else -> "Изменения сохранены."
     }
 }
+
+private val WINDOWS_DRIVE_PATH_REGEX = Regex("[A-Za-z]:\\\\")
 
 private fun localizedFirstLineOrFallback(output: String, fallback: String): String {
     val firstLine = output.lineSequence().firstOrNull()?.trim().orEmpty()
     if (firstLine.isBlank()) return fallback
     val hasCyrillic = firstLine.any { it in '\u0400'..'\u04FF' }
-    val hasLeakage = firstLine.contains("C:\\", ignoreCase = true) ||
+    val hasLeakage = WINDOWS_DRIVE_PATH_REGEX.containsMatchIn(firstLine) ||
         firstLine.contains("Exception", ignoreCase = true) ||
         firstLine.contains("token=", ignoreCase = true) ||
-        firstLine.contains("password=", ignoreCase = true)
+        firstLine.contains("password=", ignoreCase = true) ||
+        firstLine.contains("AppData", ignoreCase = true)
     return if (hasCyrillic && !hasLeakage) firstLine else fallback
+}
+
+internal fun isWindowsUiErrorMessage(message: String): Boolean {
+    val lower = message.trim().lowercase()
+    if (lower.isBlank()) return false
+    return listOf(
+        "не удалось",
+        "ошибк",
+        "недоступн",
+        "не подтвержд",
+        "конфликт",
+        "истек",
+        "истёк",
+        "устарел",
+        "отклон",
+        "отмен",
+        "запрещ",
+        "код: gates_",
+        "сначала отключите",
+        "не найден",
+        "не привязан",
+        "превысил",
+        "выберите хотя бы",
+        "добавьте полный путь",
+        "не поддержива",
+        "порты должны",
+        "не должны совпадать",
+        "mtu должен",
+        "с ошибками",
+    ).any { it in lower }
 }
 
 internal fun windowsUiFailureCode(command: String, result: RuntimeCommandResult): String? {
@@ -116,6 +173,8 @@ internal fun windowsUiFailureCode(command: String, result: RuntimeCommandResult)
         "selected route is not available" in detail -> "GATES_ROUTE_UNAVAILABLE"
         "expected .exe path or process name" in detail -> "GATES_INVALID_APP"
         "gates_protection_requires_exe_paths" in detail -> "GATES_PROTECTION_REQUIRES_EXE_PATHS"
+        "gates_protection_conflict" in detail -> "GATES_PROTECTION_CONFLICT"
+        "gates_protection_config_conflict" in detail -> "GATES_PROTECTION_CONFIG_CONFLICT"
         "gates_protection_missing_exe" in detail || "missing_exe" in detail -> "GATES_PROTECTION_MISSING_EXE"
         "gates_protection_stop_first" in detail -> "GATES_PROTECTION_STOP_FIRST"
         "gates_protection_requires_tun" in detail || "gates_protection_requires_service" in detail -> "GATES_PROTECTION_REQUIRES_TUN"

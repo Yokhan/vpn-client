@@ -149,11 +149,11 @@ object DashboardRocketTokens {
     const val FlameMaxScale = 1.15f
     const val LeftFlameX = -10
     const val RightFlameX = 8
-    const val RocketY = -40
+    const val RocketY = -28
     const val FlameY = 177
     const val RocketHorizontalBleed = 12
     const val RocketVerticalBleed = 28
-    const val RocketBottomBleed = 72
+    const val RocketBottomBleed = 0
 }
 
 @Immutable
@@ -181,6 +181,8 @@ data class DashboardUiLabels(
     val status: String,
     val protocol: String,
     val menu: String = "Меню",
+    val connectionError: String = "Ошибка подключения",
+    val errorStatus: String = "ОШИБКА",
 ) {
     companion object {
         val Russian = DashboardUiLabels(
@@ -205,6 +207,8 @@ data class DashboardUiLabels(
             latency = "ЗАДЕРЖКА",
             status = "СТАТУС",
             protocol = "ПРОТОКОЛ",
+            connectionError = "Ошибка подключения",
+            errorStatus = "ОШИБКА",
         )
     }
 }
@@ -298,7 +302,7 @@ fun YokhanDashboardScreen(
                         latencyLabel = state.latencyLabel,
                         testRunning = state.isConnectionTestRunning,
                         protocolLabel = state.activeProfileProtocolLabel,
-                        connected = connected,
+                        connectionStatus = state.connectionStatus,
                         colors = colors,
                         labels = labels,
                         typography = typography,
@@ -324,7 +328,7 @@ fun YokhanDashboardScreen(
                         ) {
                             LaunchPanel(state.connectionStatus, state.uploadLabel, state.downloadLabel, connected, themeSpaceActive, colors, labels, typography, actions, tuning)
                             Spacer(Modifier.height(44.dp))
-                            ConnectionStatusRow(state.connectionStatus, state.timerLabel, connected, colors, labels, typography)
+                            ConnectionStatusRow(state.connectionStatus, state.timerLabel, state.errorMessage, connected, colors, labels, typography)
                             if (visibility.showConnectionTest) {
                                 ConnectionTestButton(state.isConnectionTestRunning, state.canRunConnectionTest, colors, labels, typography, actions, tuning)
                             }
@@ -358,13 +362,14 @@ fun YokhanDashboardScreen(
                         CurrentConfigCard(
                             profileName = state.activeProfileName,
                             profileSubtitle = state.activeProfileSubtitle,
+                            connectionStatus = state.connectionStatus,
                             colors = colors,
                             labels = labels,
                             typography = typography,
                             onClick = actions.onCurrentConfigClick,
                         )
                         LaunchPanel(state.connectionStatus, state.uploadLabel, state.downloadLabel, connected, themeSpaceActive, colors, labels, typography, actions, tuning)
-                        ConnectionStatusRow(state.connectionStatus, state.timerLabel, connected, colors, labels, typography)
+                        ConnectionStatusRow(state.connectionStatus, state.timerLabel, state.errorMessage, connected, colors, labels, typography)
                         if (visibility.showConnectionTest) {
                             ConnectionTestButton(state.isConnectionTestRunning, state.canRunConnectionTest, colors, labels, typography, actions, tuning)
                         }
@@ -458,6 +463,7 @@ private fun DashboardToolbar(
 private fun CurrentConfigCard(
     profileName: String,
     profileSubtitle: String,
+    connectionStatus: ConnectionStatus,
     colors: DashboardColors,
     labels: DashboardUiLabels,
     typography: DashboardTypography,
@@ -501,7 +507,7 @@ private fun CurrentConfigCard(
                 modifier = Modifier.padding(top = 4.dp),
             )
         }
-        SignalBox(colors)
+        SignalBox(connectionStatus, colors)
     }
 }
 
@@ -583,6 +589,9 @@ private fun SpeedPanel(
             fontSize = 10.sp,
             fontWeight = FontWeight.SemiBold,
             letterSpacing = 0.8.sp,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
         Row(
             modifier = Modifier.padding(top = 4.dp),
@@ -595,12 +604,17 @@ private fun SpeedPanel(
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
             Text(
                 text = arrow,
                 color = if (active) colors.accent else colors.secondary.copy(alpha = 0.55f),
                 fontFamily = typography.mono,
                 fontSize = 12.sp,
+                maxLines = 1,
+                softWrap = false,
                 modifier = Modifier.padding(start = 4.dp),
             )
         }
@@ -701,6 +715,54 @@ private fun OrbScene(
     }
 }
 
+internal enum class DashboardStatusTone {
+    Connected,
+    Neutral,
+    InProgress,
+    Error,
+}
+
+internal data class DashboardStatusDisplay(
+    val text: String,
+    val tone: DashboardStatusTone,
+)
+
+internal fun resolveConnectionStatusRowDisplay(
+    status: ConnectionStatus,
+    labels: DashboardUiLabels,
+): DashboardStatusDisplay = when (status) {
+    ConnectionStatus.Connected -> DashboardStatusDisplay(labels.connected, DashboardStatusTone.Connected)
+    ConnectionStatus.Connecting -> DashboardStatusDisplay(labels.connecting, DashboardStatusTone.InProgress)
+    ConnectionStatus.Disconnecting -> DashboardStatusDisplay(labels.disconnecting, DashboardStatusTone.InProgress)
+    ConnectionStatus.Disconnected -> DashboardStatusDisplay(labels.tapConnect, DashboardStatusTone.Neutral)
+    ConnectionStatus.Error -> DashboardStatusDisplay(labels.connectionError, DashboardStatusTone.Error)
+}
+
+internal fun resolveTelemetryStatusDisplay(
+    status: ConnectionStatus,
+    labels: DashboardUiLabels,
+): DashboardStatusDisplay = when (status) {
+    ConnectionStatus.Connected -> DashboardStatusDisplay(labels.connected, DashboardStatusTone.Connected)
+    ConnectionStatus.Connecting -> DashboardStatusDisplay(labels.connecting, DashboardStatusTone.InProgress)
+    ConnectionStatus.Disconnecting -> DashboardStatusDisplay(labels.disconnecting, DashboardStatusTone.InProgress)
+    ConnectionStatus.Disconnected -> DashboardStatusDisplay(labels.disconnected, DashboardStatusTone.Neutral)
+    ConnectionStatus.Error -> DashboardStatusDisplay(labels.errorStatus, DashboardStatusTone.Error)
+}
+
+internal fun resolveVisibleConnectionError(
+    status: ConnectionStatus,
+    errorMessage: String?,
+): String? = if (status != ConnectionStatus.Connected) {
+    errorMessage?.trim()?.takeIf { it.isNotEmpty() }
+} else {
+    null
+}
+
+internal fun canRequestConnectionTest(
+    canRunTest: Boolean,
+    testRunning: Boolean,
+): Boolean = canRunTest && !testRunning
+
 @Composable
 private fun rememberDashboardPulse(
     active: Boolean,
@@ -709,61 +771,93 @@ private fun rememberDashboardPulse(
     durationMillis: Int,
     label: String,
 ): State<Float> {
-    if (!active) return remember(initialValue) { mutableStateOf(initialValue) }
-    return rememberInfiniteTransition(label = "$label-transition").animateFloat(
-        initialValue = initialValue,
-        targetValue = targetValue,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis, easing = CssEaseInOut),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = label,
-    )
+    val transition = rememberInfiniteTransition(label = "$label-transition")
+    val idleState = remember(initialValue) { mutableStateOf(initialValue) }
+    return if (active) {
+        transition.animateFloat(
+            initialValue = initialValue,
+            targetValue = targetValue,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis, easing = CssEaseInOut),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = label,
+        )
+    } else {
+        idleState
+    }
 }
 
 @Composable
 private fun ConnectionStatusRow(
     connectionStatus: ConnectionStatus,
     timerLabel: String,
+    errorMessage: String?,
     connected: Boolean,
     colors: DashboardColors,
     labels: DashboardUiLabels,
     typography: DashboardTypography,
 ) {
-    val statusText = when (connectionStatus) {
-        ConnectionStatus.Connected -> labels.connected
-        ConnectionStatus.Connecting -> labels.connecting
-        ConnectionStatus.Disconnecting -> labels.disconnecting
-        else -> labels.tapConnect
-    }
-    Row(
+    val display = resolveConnectionStatusRowDisplay(connectionStatus, labels)
+    val visibleError = resolveVisibleConnectionError(connectionStatus, errorMessage)
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(top = 12.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        if (connected) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (connected) {
+                Text(
+                    text = display.text,
+                    color = colors.primary,
+                    fontFamily = typography.mono,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = timerLabel,
+                    color = colors.primary,
+                    fontFamily = typography.mono,
+                    fontSize = 12.sp,
+                )
+            } else {
+                val statusColor = when (display.tone) {
+                    DashboardStatusTone.Error -> colors.danger
+                    DashboardStatusTone.InProgress -> colors.secondary
+                    DashboardStatusTone.Connected -> colors.primary
+                    DashboardStatusTone.Neutral -> colors.tertiary
+                }
+                Text(
+                    text = display.text,
+                    color = statusColor,
+                    fontFamily = typography.mono,
+                    fontSize = 12.sp,
+                    fontWeight = if (display.tone == DashboardStatusTone.Error) FontWeight.SemiBold else FontWeight.Normal,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("dashboard.status.text"),
+                )
+            }
+        }
+        if (visibleError != null) {
             Text(
-                text = statusText,
-                color = colors.primary,
-                fontFamily = typography.mono,
+                text = visibleError,
+                color = colors.danger,
+                fontFamily = typography.text,
                 fontSize = 12.sp,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = timerLabel,
-                color = colors.primary,
-                fontFamily = typography.mono,
-                fontSize = 12.sp,
-            )
-        } else {
-            Text(
-                text = statusText,
-                color = colors.tertiary,
-                fontFamily = typography.mono,
-                fontSize = 12.sp,
+                lineHeight = 16.sp,
                 textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth(),
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp, start = 8.dp, end = 8.dp)
+                    .testTag("dashboard.status.error"),
             )
         }
     }
@@ -779,7 +873,7 @@ private fun ConnectionTestButton(
     actions: DashboardUiActions,
     tuning: DashboardUiTuning,
 ) {
-    val canRequestTest = !testRunning
+    val canRequestTest = canRequestConnectionTest(canRunTest = canRunTest, testRunning = testRunning)
     val foreground = when {
         testRunning -> colors.accent
         canRunTest -> colors.secondary
@@ -814,12 +908,13 @@ private fun ConnectionTestButton(
     ) {
         Row(
             modifier = Modifier
-                .shadow(if (testRunning) 5.dp else 2.dp, RoundedCornerShape(YokhanRadius.Control), clip = false)
-                .height(38.dp)
+                .shadow(if (testRunning) 5.dp else if (canRunTest) 2.dp else 0.dp, RoundedCornerShape(YokhanRadius.Control), clip = false)
+                .heightIn(min = YokhanSpacing.ControlMinHeight)
                 .clip(RoundedCornerShape(YokhanRadius.Control))
                 .background(colors.surface)
                 .border(YokhanStroke.Thin, borderColor, RoundedCornerShape(YokhanRadius.Control))
-                .clickable(enabled = canRequestTest, onClick = actions.onRunConnectionTest)
+                .clickable(enabled = canRequestTest, role = Role.Button, onClick = actions.onRunConnectionTest)
+                .testTag("dashboard.connection_test")
                 .padding(horizontal = 17.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -967,7 +1062,8 @@ private fun FirstRunCard(
                     .fillMaxWidth()
                     .height(2.5.dp)
                     .clip(RoundedCornerShape(YokhanRadius.Pill))
-                    .background(colors.accent.copy(alpha = pulseAlpha.value)),
+                    .graphicsLayer { alpha = pulseAlpha.value }
+                    .background(colors.accent),
             )
         }
     }
@@ -1059,13 +1155,26 @@ private fun DashboardTelemetryStrip(
     latencyLabel: String,
     testRunning: Boolean,
     protocolLabel: String,
-    connected: Boolean,
+    connectionStatus: ConnectionStatus,
     colors: DashboardColors,
     labels: DashboardUiLabels,
     typography: DashboardTypography,
     modifier: Modifier = Modifier,
 ) {
     val stripShape = RoundedCornerShape(YokhanRadius.Card)
+    val statusDisplay = resolveTelemetryStatusDisplay(connectionStatus, labels)
+    val statusTextColor = when (statusDisplay.tone) {
+        DashboardStatusTone.Connected -> colors.success
+        DashboardStatusTone.InProgress -> colors.primary
+        DashboardStatusTone.Neutral -> colors.secondary
+        DashboardStatusTone.Error -> colors.danger
+    }
+    val statusIconColor = when (statusDisplay.tone) {
+        DashboardStatusTone.Connected -> colors.success
+        DashboardStatusTone.InProgress -> colors.accent
+        DashboardStatusTone.Neutral -> colors.tertiary
+        DashboardStatusTone.Error -> colors.danger
+    }
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -1083,14 +1192,13 @@ private fun DashboardTelemetryStrip(
         ) {
             StatsSegment(ICON_LATENCY, if (testRunning) "..." else latencyLabel, labels.latency, colors, typography)
             StatsDivider(colors)
-            val statusColor = if (connected) colors.success else colors.danger
             StatsSegment(
                 ICON_STATUS,
-                if (connected) labels.connected else labels.disconnected,
+                statusDisplay.text,
                 labels.status,
-                colors.copy(primary = statusColor),
+                colors.copy(primary = statusTextColor),
                 typography,
-                iconColor = statusColor,
+                iconColor = statusIconColor,
             )
             StatsDivider(colors)
             StatsSegment(ICON_PROTOCOL, protocolLabel, labels.protocol, colors, typography)
@@ -1121,6 +1229,8 @@ private fun RowScope.StatsSegment(
                 fontFamily = typography.mono,
                 fontSize = 12.sp,
                 lineHeight = 12.sp,
+                maxLines = 1,
+                softWrap = false,
             )
             Text(
                 text = value,
@@ -1130,6 +1240,8 @@ private fun RowScope.StatsSegment(
                 lineHeight = 12.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(start = 4.dp),
             )
         }
@@ -1140,6 +1252,8 @@ private fun RowScope.StatsSegment(
             fontSize = 10.sp,
             lineHeight = 12.sp,
             maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -1180,8 +1294,44 @@ private fun SectionLabel(
     }
 }
 
+internal enum class SignalDotTone {
+    Muted,
+    Active,
+    Error,
+}
+
+internal data class SignalIndicatorSpec(
+    val litBars: Int,
+    val pulsing: Boolean,
+    val dotTone: SignalDotTone,
+)
+
+internal fun resolveSignalIndicator(status: ConnectionStatus): SignalIndicatorSpec = when (status) {
+    ConnectionStatus.Connected -> SignalIndicatorSpec(litBars = 4, pulsing = false, dotTone = SignalDotTone.Active)
+    ConnectionStatus.Connecting -> SignalIndicatorSpec(litBars = 2, pulsing = true, dotTone = SignalDotTone.Active)
+    ConnectionStatus.Disconnecting -> SignalIndicatorSpec(litBars = 1, pulsing = true, dotTone = SignalDotTone.Active)
+    ConnectionStatus.Disconnected -> SignalIndicatorSpec(litBars = 0, pulsing = false, dotTone = SignalDotTone.Muted)
+    ConnectionStatus.Error -> SignalIndicatorSpec(litBars = 0, pulsing = false, dotTone = SignalDotTone.Error)
+}
+
 @Composable
-private fun SignalBox(colors: DashboardColors) {
+private fun SignalBox(
+    connectionStatus: ConnectionStatus,
+    colors: DashboardColors,
+) {
+    val spec = resolveSignalIndicator(connectionStatus)
+    val pulse = rememberDashboardPulse(
+        active = spec.pulsing,
+        initialValue = 0.35f,
+        targetValue = 1f,
+        durationMillis = 680,
+        label = "signal-box-pulse",
+    )
+    val dotColor = when (spec.dotTone) {
+        SignalDotTone.Active -> colors.accent
+        SignalDotTone.Error -> colors.danger.copy(alpha = 0.65f)
+        SignalDotTone.Muted -> colors.tertiary.copy(alpha = 0.45f)
+    }
     Box(
         modifier = Modifier
             .size(44.dp)
@@ -1190,11 +1340,19 @@ private fun SignalBox(colors: DashboardColors) {
     ) {
         Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             listOf(7.dp, 11.dp, 16.dp, 8.dp).forEachIndexed { index, height ->
+                val isLit = index < spec.litBars
                 Box(
                     Modifier
                         .width(4.dp)
                         .height(height)
-                        .background(colors.primary.copy(alpha = if (index == 3) 0.16f else 1f))
+                        .graphicsLayer {
+                            alpha = when {
+                                !isLit -> 0.16f
+                                spec.pulsing -> pulse.value
+                                else -> 1f
+                            }
+                        }
+                        .background(colors.primary)
                 )
             }
         }
@@ -1203,8 +1361,11 @@ private fun SignalBox(colors: DashboardColors) {
                 .align(Alignment.TopEnd)
                 .padding(top = 5.dp, end = 5.dp)
                 .size(5.dp)
+                .graphicsLayer {
+                    alpha = if (spec.pulsing) pulse.value else 1f
+                }
                 .clip(CircleShape)
-                .background(colors.accent)
+                .background(dotColor)
         )
     }
 }
@@ -1212,8 +1373,10 @@ private fun SignalBox(colors: DashboardColors) {
 @Composable
 private fun WaveLine(active: Boolean, colors: DashboardColors, modifier: Modifier = Modifier) {
     val lineAlpha = if (active) 0.72f else 0.16f
-    val phase = if (active) {
-        rememberInfiniteTransition(label = "wave-line").animateFloat(
+    val transition = rememberInfiniteTransition(label = "wave-line")
+    val idlePhase = remember { mutableStateOf(0f) }
+    val phaseState = if (active) {
+        transition.animateFloat(
             initialValue = 0f,
             targetValue = (kotlin.math.PI * 2.0).toFloat(),
             animationSpec = infiniteRepeatable(
@@ -1221,20 +1384,21 @@ private fun WaveLine(active: Boolean, colors: DashboardColors, modifier: Modifie
                 repeatMode = RepeatMode.Restart,
             ),
             label = "wave-phase",
-        ).value
+        )
     } else {
-        0f
+        idlePhase
     }
     Canvas(modifier) {
+        val phase = phaseState.value.toDouble()
         val steps = 24
         val amplitude = if (active) size.height * 0.34f else size.height * 0.22f
         val centerY = size.height * 0.5f
         val stepWidth = size.width / steps
         var prevX = 0f
-        var prevY = centerY - kotlin.math.sin(phase.toDouble()).toFloat() * amplitude
+        var prevY = centerY - kotlin.math.sin(phase).toFloat() * amplitude
         for (i in 1..steps) {
             val x = i * stepWidth
-            val theta = (i.toDouble() / steps) * (kotlin.math.PI * 6.0) + phase.toDouble()
+            val theta = (i.toDouble() / steps) * (kotlin.math.PI * 6.0) + phase
             val y = centerY - kotlin.math.sin(theta).toFloat() * amplitude
             drawLine(
                 color = colors.accent.copy(alpha = lineAlpha),
@@ -1268,6 +1432,17 @@ private fun OrbMarks(connected: Boolean, colors: DashboardColors, modifier: Modi
     }
 }
 
+internal fun shouldResetRocketForLaunch(
+    currentYOffset: Float,
+    currentAlpha: Float,
+): Boolean = currentYOffset < 0f || currentAlpha < 0.05f
+
+internal fun rocketSceneHeight(
+    rocketHeight: Int = DashboardRocketTokens.RocketHeight,
+    verticalBleed: Int = DashboardRocketTokens.RocketVerticalBleed,
+    bottomBleed: Int = DashboardRocketTokens.RocketBottomBleed,
+): Int = rocketHeight + verticalBleed * 2 + bottomBleed
+
 @Composable
 private fun DashboardRocket(
     connectionStatus: ConnectionStatus,
@@ -1293,7 +1468,7 @@ private fun DashboardRocket(
     val flameMaxDrawWidth = tuning.flameWidth * flameMaxScaleX
     val flameMaxDrawHeight = tuning.flameHeight * DashboardRocketTokens.FlameMaxScale
     val flameMaxDrawOffsetX = (flameMaxDrawWidth - tuning.flameWidth) / 2f
-    val sceneHeight = tuning.rocketHeight + rocketVerticalBleed * 2 + rocketBottomBleed
+    val sceneHeight = rocketSceneHeight(tuning.rocketHeight, rocketVerticalBleed, rocketBottomBleed)
     val sceneWidth = tuning.rocketWidth + rocketHorizontalBleed * 2
     val rocketPainter = painterResource(Res.drawable.ic_dashboard_spaceship)
     val flamePainter = painterResource(Res.drawable.ic_dashboard_spaceship_flame)
@@ -1303,7 +1478,8 @@ private fun DashboardRocket(
             connectionStatus == ConnectionStatus.Connected
         if (shouldDock) {
             visible = true
-            if (yOffset.value < -1f || alpha.value < 0.05f) {
+            if (shouldResetRocketForLaunch(yOffset.value, alpha.value)) {
+                alpha.snapTo(0f)
                 yOffset.snapTo(1.15f)
             }
             coroutineScope {

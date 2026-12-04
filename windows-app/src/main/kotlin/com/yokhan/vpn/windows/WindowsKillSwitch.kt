@@ -24,23 +24,98 @@ internal fun windowsProtectionLabel(state: WindowsProtectionState): String = whe
     WindowsProtectionState.ERROR -> "Ошибка защиты. Не считайте соединение защищённым"
 }
 
-internal fun windowsProtectionDashboardLabels(state: WindowsProtectionState, enabled: Boolean,
-    connected: Boolean): DashboardUiLabels = when {
-    state == WindowsProtectionState.BLOCKED && enabled && !connected -> DashboardUiLabels.Russian.copy(
-        disconnected = "ТРАФИК ЗАБЛОКИРОВАН", connectAction = "ПОДКЛЮЧИТЬ VPN",
-        orbIdle = "СТАРТ", tapConnect = "Защита при обрыве активна")
-    state == WindowsProtectionState.BLOCKED -> DashboardUiLabels.Russian.copy(
-        disconnected = "ТРАФИК ЗАБЛОКИРОВАН", connectAction = "ОТКЛЮЧИТЬ VPN",
-        orbIdle = "СТОП", tapConnect = "Защита при обрыве")
-    state == WindowsProtectionState.ERROR -> DashboardUiLabels.Russian.copy(
-        disconnected = "ЗАЩИТА НЕ ПОДТВЕРЖДЕНА", connectAction = "ОТКЛЮЧИТЬ VPN",
-        orbIdle = "СТОП", tapConnect = "Ошибка защиты")
-    state == WindowsProtectionState.ARMED && !connected -> DashboardUiLabels.Russian.copy(
-        disconnected = "ЗАЩИТА АКТИВНА", connectAction = "ОТКЛЮЧИТЬ VPN",
-        orbIdle = "СТОП", tapConnect = "Защита при обрыве")
-    state == WindowsProtectionState.UNAVAILABLE && enabled -> DashboardUiLabels.Russian.copy(
-        disconnected = "ЗАЩИТА НЕ ПОДТВЕРЖДЕНА", tapConnect = "Служба недоступна")
-    else -> DashboardUiLabels.Russian
+internal fun windowsPrimaryActionIsStop(
+    connected: Boolean,
+    killSwitchEnabled: Boolean,
+    protectionState: WindowsProtectionState,
+): Boolean = when {
+    connected -> true
+    protectionState == WindowsProtectionState.ERROR -> true
+    protectionState == WindowsProtectionState.ARMED -> true
+    protectionState == WindowsProtectionState.BLOCKED && !killSwitchEnabled -> true
+    else -> false
+}
+
+internal suspend fun enableWindowsKillSwitchAtomically(
+    pickedExe: String?,
+    resolveTarget: (String) -> String,
+    readRuntimeMode: () -> String,
+    addProxyExe: (String) -> RuntimeCommandResult,
+    removeProxyExe: (String) -> RuntimeCommandResult,
+    setRuntimeMode: suspend (String) -> RuntimeCommandResult,
+    enableKillSwitch: suspend () -> RuntimeCommandResult,
+): Pair<String, RuntimeCommandResult> {
+    val previousRuntimeMode = readRuntimeMode()
+    var addedExe: String? = null
+    var switchedToTun = false
+
+    if (pickedExe != null) {
+        val resolvedExe = resolveTarget(pickedExe)
+        val added = addProxyExe(resolvedExe)
+        if (added.exitCode != 0) {
+            return "add-app-proxy" to added
+        }
+        addedExe = resolvedExe
+    }
+
+    if (previousRuntimeMode != "tun") {
+        val tunSet = setRuntimeMode("tun")
+        if (tunSet.exitCode != 0) {
+            addedExe?.let { runCatching { removeProxyExe(it) } }
+            return "set-runtime" to tunSet
+        }
+        switchedToTun = true
+    }
+
+    val killSwitchResult = enableKillSwitch()
+    if (killSwitchResult.exitCode != 0) {
+        if (switchedToTun) {
+            runCatching { setRuntimeMode(previousRuntimeMode) }
+        }
+        addedExe?.let { runCatching { removeProxyExe(it) } }
+    }
+    return "set-kill-switch" to killSwitchResult
+}
+
+internal fun windowsProtectionDashboardLabels(
+    state: WindowsProtectionState,
+    enabled: Boolean,
+    connected: Boolean,
+): DashboardUiLabels {
+    val primaryStop = windowsPrimaryActionIsStop(connected, enabled, state)
+    val base = if (primaryStop && !connected) {
+        DashboardUiLabels.Russian.copy(
+            connectAction = "ОТКЛЮЧИТЬ VPN",
+            orbIdle = "СТОП",
+        )
+    } else {
+        DashboardUiLabels.Russian
+    }
+    return when {
+        state == WindowsProtectionState.BLOCKED && enabled && !connected -> base.copy(
+            disconnected = "ТРАФИК ЗАБЛОКИРОВАН",
+            connectAction = "ПОДКЛЮЧИТЬ VPN",
+            orbIdle = "СТАРТ",
+            tapConnect = "Защита при обрыве активна",
+        )
+        state == WindowsProtectionState.BLOCKED -> base.copy(
+            disconnected = "ТРАФИК ЗАБЛОКИРОВАН",
+            tapConnect = "Защита при обрыве",
+        )
+        state == WindowsProtectionState.ERROR -> base.copy(
+            disconnected = "ЗАЩИТА НЕ ПОДТВЕРЖДЕНА",
+            tapConnect = "Ошибка защиты",
+        )
+        state == WindowsProtectionState.ARMED && !connected -> base.copy(
+            disconnected = "ЗАЩИТА АКТИВНА",
+            tapConnect = "Защита при обрыве",
+        )
+        state == WindowsProtectionState.UNAVAILABLE && enabled -> base.copy(
+            disconnected = "ЗАЩИТА НЕ ПОДТВЕРЖДЕНА",
+            tapConnect = "Служба недоступна",
+        )
+        else -> base
+    }
 }
 
 internal fun windowsProtectionPayloadJson(config: WindowsAppConfig): String =

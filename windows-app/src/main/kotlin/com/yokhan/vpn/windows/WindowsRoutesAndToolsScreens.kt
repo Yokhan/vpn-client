@@ -250,10 +250,6 @@ internal fun WindowsRoutesScreen(
                 TrafficPolicyAndNetworkCards(colors, typography)
             } else null,
         ) { colors, typography ->
-            if (statusMessage.isNotBlank()) {
-                YokhanBody(statusMessage, colors, typography)
-            }
-
             YokhanRouteCard("Выбор маршрута", colors, typography) {
                 RouteOptionRow(
                     tag = "auto",
@@ -304,6 +300,7 @@ internal fun WindowsLogsScreen(
     onRefresh: () -> Unit,
     onCopy: (String) -> Unit,
     onSave: (String) -> Unit,
+    bottomInsetPaddingDp: Int = 64,
     modifier: Modifier = Modifier,
 ) {
     var levelFilter by remember { mutableStateOf("all") }
@@ -340,10 +337,9 @@ internal fun WindowsLogsScreen(
         spaceActive = spaceActive,
         onMenuClick = onMenuClick,
         onBack = onBack,
+        bottomInsetPaddingDp = bottomInsetPaddingDp,
         modifier = modifier.testTag("logs.screen"),
     ) { colors, typography ->
-        if (statusMessage.isNotBlank()) YokhanBody(statusMessage, colors, typography)
-
         YokhanRouteCard("Источник и фильтры", colors, typography) {
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
