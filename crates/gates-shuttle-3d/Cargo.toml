@@ -1,0 +1,27 @@
+[package]
+name = "gates_shuttle_3d"
+version = "0.1.0"
+edition = "2021"
+description = "Unified native wgpu 3D PBR + GPU FireThrust particle renderer for GATES Shuttle"
+
+[lib]
+name = "gates_shuttle_3d"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wgpu = "24"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.29"
+gltf = "1.4"
+jni = "0.21"
+
+[dev-dependencies]
+png = "0.17"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

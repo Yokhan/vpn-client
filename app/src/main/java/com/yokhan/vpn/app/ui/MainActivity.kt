@@ -13,6 +13,8 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.activity.addCallback
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.CompositionLocalProvider
+import com.yokhan.gates.shared.ui.shuttle3d.LocalShuttleRenderActive
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -93,6 +95,7 @@ class MainActivity : ThemedActivity(),
     private lateinit var fragmentHostView: View
     private val selectedRoute = mutableStateOf(YokhanShellRoute.Home)
     private val shellServiceState = mutableStateOf(BaseService.State.Idle)
+    private val activityForeground = mutableStateOf(true)
     private val shellBanner = mutableStateOf<com.yokhan.gates.app.ui.shell.YokhanShellBanner?>(null)
     private var bannerSequence = 0L
     private var fragmentHostReady = false
@@ -104,19 +107,21 @@ class MainActivity : ThemedActivity(),
         super.onCreate(savedInstanceState)
 
         setContent {
-            YokhanMainShell(
-                selectedRoute = selectedRoute.value,
-                serviceState = shellServiceState.value,
-                onRouteSelected = { route -> displayRoute(route) },
-                onActivityRouteSelected = ::openActivityRoute,
-                onFragmentHostReady = { host ->
-                    fragmentHostView = host
-                    onFragmentHostReady(host, savedInstanceState)
-                },
-                banner = shellBanner.value,
-                onDismissBanner = { shellBanner.value = null },
-                content = { dashboardController.Content() },
-            )
+            CompositionLocalProvider(LocalShuttleRenderActive provides activityForeground.value) {
+                YokhanMainShell(
+                    selectedRoute = selectedRoute.value,
+                    serviceState = shellServiceState.value,
+                    onRouteSelected = { route -> displayRoute(route) },
+                    onActivityRouteSelected = ::openActivityRoute,
+                    onFragmentHostReady = { host ->
+                        fragmentHostView = host
+                        onFragmentHostReady(host, savedInstanceState)
+                    },
+                    banner = shellBanner.value,
+                    onDismissBanner = { shellBanner.value = null },
+                    content = { dashboardController.Content() },
+                )
+            }
         }
         onBackPressedDispatcher.addCallback {
             if (supportFragmentManager.backStackEntryCount > 0) {
@@ -654,11 +659,17 @@ class MainActivity : ThemedActivity(),
 
     override fun onResume() {
         super.onResume()
+        activityForeground.value = true
         YokhanKeycloakAuth.onHostResumed(YokhanKeycloakAuth.isAuthReturnIntent(intent))
         YokhanAppUpdater.resumePendingInstall(this)
         if (selectedRoute.value == YokhanShellRoute.Home) {
             dashboardController.onShown()
         }
+    }
+
+    override fun onPause() {
+        activityForeground.value = false
+        super.onPause()
     }
 
     override fun onStart() {
@@ -667,6 +678,7 @@ class MainActivity : ThemedActivity(),
     }
 
     override fun onStop() {
+        activityForeground.value = false
         connection.updateConnectionId(SagerConnection.CONNECTION_ID_MAIN_ACTIVITY_BACKGROUND)
         super.onStop()
     }

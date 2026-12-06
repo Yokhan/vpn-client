@@ -13,6 +13,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -33,6 +34,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
@@ -49,6 +51,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -67,6 +70,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -84,6 +88,7 @@ import com.yokhan.gates.shared.domain.ConnectionStatus
 import com.yokhan.gates.shared.domain.DashboardState
 import com.yokhan.gates.shared.ui.design.YokhanLayout
 import com.yokhan.gates.shared.ui.design.YokhanMotion
+import com.yokhan.gates.shared.ui.shuttle3d.GatesShuttle3DView
 import com.yokhan.gates.shared.ui.design.YokhanPalette
 import com.yokhan.gates.shared.ui.design.YokhanRadius
 import com.yokhan.gates.shared.ui.design.YokhanSpacing
@@ -671,6 +676,8 @@ private fun OrbScene(
     )
 
     val orbStatusDisplay = resolveTelemetryStatusDisplay(connectionStatus, labels)
+    var userYawOffset by remember { mutableFloatStateOf(0f) }
+    var userPitchOffset by remember { mutableFloatStateOf(0f) }
     val orbActionDescription = when (connectionStatus) {
         ConnectionStatus.Connected -> "Отключить VPN"
         ConnectionStatus.Connecting -> labels.connecting
@@ -691,6 +698,27 @@ private fun OrbScene(
             .semantics {
                 contentDescription = orbActionDescription
                 stateDescription = orbStatusDisplay.text
+            }
+            .pointerInput(rocketRunning) {
+                if (!rocketRunning) {
+                    userYawOffset = 0f
+                    userPitchOffset = 0f
+                    return@pointerInput
+                }
+                detectDragGestures(
+                    onDragEnd = {
+                        userYawOffset = 0f
+                        userPitchOffset = 0f
+                    },
+                    onDragCancel = {
+                        userYawOffset = 0f
+                        userPitchOffset = 0f
+                    },
+                ) { change, dragAmount ->
+                    change.consume()
+                    userYawOffset = (userYawOffset + dragAmount.x * 0.35f).coerceIn(-48f, 48f)
+                    userPitchOffset = (userPitchOffset + dragAmount.y * 0.25f).coerceIn(-28f, 28f)
+                }
             }
             .clickable(
                 interactionSource = interactionSource,
@@ -729,7 +757,13 @@ private fun OrbScene(
                 letterSpacing = 1.2.sp,
             )
         }
-        DashboardRocket(connectionStatus, flameScale, tuning)
+        DashboardRocket(
+            connectionStatus = connectionStatus,
+            flameScale = flameScale,
+            tuning = tuning,
+            userYawOffsetDeg = userYawOffset,
+            userPitchOffsetDeg = userPitchOffset,
+        )
     }
 }
 
@@ -1484,6 +1518,8 @@ private fun DashboardRocket(
     connectionStatus: ConnectionStatus,
     flameScale: State<Float>,
     tuning: DashboardUiTuning,
+    userYawOffsetDeg: Float = 0f,
+    userPitchOffsetDeg: Float = 0f,
 ) {
     val initiallyVisible = connectionStatus == ConnectionStatus.Connecting ||
         connectionStatus == ConnectionStatus.Connected ||
@@ -1554,56 +1590,68 @@ private fun DashboardRocket(
                 clip = false
             },
     ) {
-        Image(
-            painter = rocketPainter,
-            contentDescription = null,
-            contentScale = ContentScale.Fit,
+        GatesShuttle3DView(
+            connectionStatus = connectionStatus,
+            flamePulse = flameScale,
+            userYawOffsetDeg = userYawOffsetDeg,
+            userPitchOffsetDeg = userPitchOffsetDeg,
             modifier = Modifier
-                .offset(x = rocketLeft.dp, y = rocketTop.dp)
-                .size(width = tuning.rocketWidth.dp, height = tuning.rocketHeight.dp),
+                .align(Alignment.Center)
+                .requiredSize(width = 240.dp, height = 316.dp)
+                .offset(y = 14.dp),
+            fallbackContent = {
+                Image(
+                    painter = rocketPainter,
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .offset(x = rocketLeft.dp, y = rocketTop.dp)
+                        .size(width = tuning.rocketWidth.dp, height = tuning.rocketHeight.dp),
+                )
+                Box(
+                    modifier = Modifier
+                        .offset(x = (leftFlameLeft - flameMaxDrawOffsetX).dp, y = (rocketTop + tuning.flameY).dp)
+                        .size(width = flameMaxDrawWidth.dp, height = flameMaxDrawHeight.dp)
+                        .graphicsLayer { clip = false },
+                ) {
+                    Image(
+                        painter = flamePainter,
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .offset(x = flameMaxDrawOffsetX.dp)
+                            .size(width = tuning.flameWidth.dp, height = tuning.flameHeight.dp)
+                            .graphicsLayer {
+                                scaleY = flameScale.value
+                                scaleX = 1f + (flameScale.value - 1f) * 0.4f
+                                transformOrigin = TransformOrigin(0.5f, 0f)
+                                clip = false
+                            },
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .offset(x = (rightFlameLeft - flameMaxDrawOffsetX).dp, y = (rocketTop + tuning.flameY).dp)
+                        .size(width = flameMaxDrawWidth.dp, height = flameMaxDrawHeight.dp)
+                        .graphicsLayer { clip = false },
+                ) {
+                    Image(
+                        painter = flamePainter,
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .offset(x = flameMaxDrawOffsetX.dp)
+                            .size(width = tuning.flameWidth.dp, height = tuning.flameHeight.dp)
+                            .graphicsLayer {
+                                scaleY = flameScale.value
+                                scaleX = 1f + (flameScale.value - 1f) * 0.4f
+                                transformOrigin = TransformOrigin(0.5f, 0f)
+                                clip = false
+                            },
+                    )
+                }
+            },
         )
-        Box(
-            modifier = Modifier
-                .offset(x = (leftFlameLeft - flameMaxDrawOffsetX).dp, y = (rocketTop + tuning.flameY).dp)
-                .size(width = flameMaxDrawWidth.dp, height = flameMaxDrawHeight.dp)
-                .graphicsLayer { clip = false },
-        ) {
-            Image(
-                painter = flamePainter,
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .offset(x = flameMaxDrawOffsetX.dp)
-                    .size(width = tuning.flameWidth.dp, height = tuning.flameHeight.dp)
-                    .graphicsLayer {
-                        scaleY = flameScale.value
-                        scaleX = 1f + (flameScale.value - 1f) * 0.4f
-                        transformOrigin = TransformOrigin(0.5f, 0f)
-                        clip = false
-                    },
-            )
-        }
-        Box(
-            modifier = Modifier
-                .offset(x = (rightFlameLeft - flameMaxDrawOffsetX).dp, y = (rocketTop + tuning.flameY).dp)
-                .size(width = flameMaxDrawWidth.dp, height = flameMaxDrawHeight.dp)
-                .graphicsLayer { clip = false },
-        ) {
-            Image(
-                painter = flamePainter,
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .offset(x = flameMaxDrawOffsetX.dp)
-                    .size(width = tuning.flameWidth.dp, height = tuning.flameHeight.dp)
-                    .graphicsLayer {
-                        scaleY = flameScale.value
-                        scaleX = 1f + (flameScale.value - 1f) * 0.4f
-                        transformOrigin = TransformOrigin(0.5f, 0f)
-                        clip = false
-                    },
-            )
-        }
         if (tuning.rocketDebugOverlay) {
             Canvas(Modifier.matchParentSize()) {
                 val flameDrawWidth = tuning.flameWidth * (1f + (flameScale.value - 1f) * 0.4f)

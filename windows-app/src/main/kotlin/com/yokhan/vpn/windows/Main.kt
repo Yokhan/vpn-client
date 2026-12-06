@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -88,6 +89,7 @@ import com.yokhan.gates.shared.ui.route.YokhanAdaptiveActionPair
 import com.yokhan.gates.shared.ui.route.YokhanBody
 import com.yokhan.gates.shared.ui.route.YokhanCaption
 import com.yokhan.gates.shared.ui.route.YokhanMonoValue
+import com.yokhan.gates.shared.ui.shuttle3d.LocalShuttleRenderActive
 import com.yokhan.gates.shared.ui.route.YokhanRouteButton
 import com.yokhan.gates.shared.ui.route.YokhanRouteCard
 import com.yokhan.gates.windows.qa.WindowsQaState
@@ -315,24 +317,28 @@ fun main(args: Array<String>) {
                         if (ownerWindowRef === window) ownerWindowRef = null
                     }
                 }
-                WindowsApp(
-                    ownerWindow = window,
-                    qa = qa,
-                    launchedFromAutostart = launchedFromAutostart,
-                    controllerOverride = sharedController,
-                    trayActions = if (trayEnabled) trayActions else null,
-                    onTrayStateChanged = { connected, routeLabel, routeTag, routes, ruBypass, serviceRunning ->
-                        trayRef?.updateState(
-                            connected = connected,
-                            activeRouteLabel = routeLabel,
-                            activeRouteTag = routeTag,
-                            routes = routes,
-                            enableRuBypass = ruBypass,
-                            windowVisible = windowVisible,
-                            serviceRunning = serviceRunning,
-                        )
-                    },
-                )
+                CompositionLocalProvider(
+                    LocalShuttleRenderActive provides (windowVisible && !windowState.isMinimized),
+                ) {
+                    WindowsApp(
+                        ownerWindow = window,
+                        qa = qa,
+                        launchedFromAutostart = launchedFromAutostart,
+                        controllerOverride = sharedController,
+                        trayActions = if (trayEnabled) trayActions else null,
+                        onTrayStateChanged = { connected, routeLabel, routeTag, routes, ruBypass, serviceRunning ->
+                            trayRef?.updateState(
+                                connected = connected,
+                                activeRouteLabel = routeLabel,
+                                activeRouteTag = routeTag,
+                                routes = routes,
+                                enableRuBypass = ruBypass,
+                                windowVisible = windowVisible,
+                                serviceRunning = serviceRunning,
+                            )
+                        },
+                    )
+                }
             }
         }
     } finally {

@@ -39,7 +39,7 @@ val defaultRuntimeDir = rootProject.projectDir.parentFile
 val windowsRuntimeDir = providers.environmentVariable("YOKHAN_SING_BOX_DIR")
     .map { file(it) }
     .orElse(defaultRuntimeDir)
-val windowsPackageVersion = "1.10.0"
+val windowsPackageVersion = "1.11.0"
 val windowsUpdateSignerSha1 = providers.environmentVariable("GATES_WINDOWS_UPDATE_SIGNER_SHA1").orElse("")
 val winswVersion = "2.12.0"
 val winswSha256 = "05b82d46ad331cc16bdc00de5c6332c1ef818df8ceefcd49c726553209b3a0da"
@@ -109,6 +109,9 @@ tasks.named<ProcessResources>("processResources") {
     from(rootProject.file("windows-service/src/main/resources/Gates.Service.xml")) {
         into("gates-service")
     }
+    from(rootProject.file("shared/ui/src/desktopMain/resources/native/windows/gates_shuttle_3d.dll")) {
+        into("native/windows")
+    }
 }
 
 val prepareGatesNativeResources by tasks.registering(Sync::class) {
@@ -127,6 +130,9 @@ val prepareGatesNativeResources by tasks.registering(Sync::class) {
     }
     from(rootProject.file("windows-service/src/main/resources/Gates.Service.xml")) {
         into("gates-service")
+    }
+    from(rootProject.file("shared/ui/src/desktopMain/resources/native/windows/gates_shuttle_3d.dll")) {
+        into("native/windows")
     }
 }
 

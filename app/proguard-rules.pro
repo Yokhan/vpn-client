@@ -28,6 +28,9 @@
 # Keep EdDSA internals stable for release verification diagnostics.
 -keep class net.i2p.crypto.eddsa.** { *; }
 
+# Keep native Rust wgpu 3D shuttle JNI entry points intact under R8 minification.
+-keep class com.yokhan.gates.shared.ui.shuttle3d.NativeShuttle3D { *; }
+
 -dontobfuscate
 -keepattributes SourceFile
 

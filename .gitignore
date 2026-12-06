@@ -27,3 +27,15 @@ jniLibs/
 
 # submodules
 /external
+
+# Rust native 3D crate build artifacts & heavy CAD intermediates
+crates/*/target/
+assets/cad/*.step
+assets/cad/highpoly_cad.glb
+assets/cad/lowpoly_cad.glb
+assets/cad/baked_2k/
+assets/cad/gauss_v2/checkpoints/
+assets/cad/gauss_v2/qa/
+.worktrees/
+/YokhanVPN/
+

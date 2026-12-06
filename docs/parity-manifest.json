@@ -1,8 +1,8 @@
 {
   "schema": "gates-platform-parity-v1",
-  "unifiedVersion": "1.10.0",
-  "androidVersion": "1.10.0",
-  "windowsVersion": "1.10.0",
+  "unifiedVersion": "1.11.0",
+  "androidVersion": "1.11.0",
+  "windowsVersion": "1.11.0",
   "parityMode": "strict",
   "author": "Yokhan (Igor Nazarov)",
   "contact": "iohanrace@gmail.com",
